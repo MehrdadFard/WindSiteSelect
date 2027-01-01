@@ -10,13 +10,13 @@ import shutil
 import re
 import hashlib
 from datetime import datetime
-from qgis.PyQt.QtCore import QCoreApplication, Qt, QVariant, QSettings
+from qgis.PyQt.QtCore import QCoreApplication, Qt, QVariant, QSettings, QMetaType
 from qgis.PyQt import sip
 from qgis.PyQt.QtGui import QIcon, QColor
 from qgis.PyQt.QtWidgets import (QAction, QMessageBox, QFileDialog, QInputDialog, QApplication, 
                                   QPushButton, QLineEdit, QVBoxLayout, QHBoxLayout, QLabel,
                                   QListWidget, QListWidgetItem, QWidget, QDoubleSpinBox, QFrame,
-                                  QSpacerItem, QSizePolicy, QTableWidget, QTableWidgetItem, 
+                                  QLayout, QSpacerItem, QSizePolicy, QTableWidget, QTableWidgetItem, 
                                   QComboBox, QCheckBox, QHeaderView, QTextEdit, QProgressBar, QSpinBox, QDialog)
 from qgis.core import (
     QgsProcessingFeedback,
@@ -28,22 +28,38 @@ from qgis.core import (
     QgsRasterRange,
     QgsGraduatedSymbolRenderer, QgsRendererRange, QgsSymbol, QgsClassificationMethod,
     QgsVectorFileWriter, QgsCoordinateTransformContext, QgsSimpleFillSymbolLayer,
-    QgsFillSymbol, QgsSingleSymbolRenderer,
+    QgsLinePatternFillSymbolLayer, QgsFillSymbol, QgsSingleSymbolRenderer,
     QgsMessageLog, Qgis
 )
 from qgis.gui import QgsMapTool, QgsRubberBand
 from qgis import processing
-from .wind_suitability_dialog import WindSuitabilityDialog
+from .wind_suitability_dialog import (
+    WindSuitabilityPanel,
+    WindSuitabilityWindow,
+    WindSuitabilityDock,
+    UI_MODE_WINDOW,
+    UI_MODE_DOCK,
+    UI_MODE_SETTINGS_KEY,
+    UI_MODE_DEFAULT,
+    normalize_ui_mode,
+)
 from .aoi_tools import (
     PolygonMapTool,
+    RectangleMapTool,
+    densify_polygon_for_crs_transform,
     load_polygon_geometry_from_vector_file,
     normalize_polygon_aoi_geometry,
     is_polygonal_aoi_geometry,
     VECTOR_FILE_FILTER,
 )
-from .analysis_crs import get_analysis_crs_for_geometry
+from .analysis_crs import (
+    crs_display_label,
+    get_analysis_crs_for_geometry,
+    utm_zone_span_note,
+    validate_metric_analysis_crs,
+)
 from .crs_reprojection_helper import is_geographic_crs, get_utm_crs_for_extent
-from .scoring_raster_helper import cleanup_temp_files, check_disk_space
+from .scoring_raster_helper import check_disk_space
 from . import results_lifecycle as _rl
 from qgis.analysis import QgsRasterCalculator, QgsRasterCalculatorEntry
 from . import resources  # noqa: F401 — registers :/plugins/wind_suitability/* for QGIS 3 and 4
@@ -63,6 +79,9 @@ except ImportError:
 # GLOBAL CONSTANTS - MCA ARCHITECTURE
 # ============================================================================
 MCA_RESOLUTION = 100.0  # meters (fixed grid resolution - NEVER computed or inferred)
+# Cell-count guards for MCA fishnet generation. Estimate uses the AOI bounding box.
+MCA_GRID_WARN_CELLS = 25000
+MCA_GRID_MAX_CELLS = 150000
 MCA_NODATA = -9999.0    # NoData value for MCA Float/Int rasters (not representable in Byte)
 # Binary 0/1 Byte suitability masks keep both 0 and 1 as valid data; use 255 as NoData.
 BINARY_BYTE_NODATA = 255
@@ -107,12 +126,10 @@ MCA_SUITABILITY_CLASS_COLORS = (
 # ============================================================================
 # CRS: SINGLE ANALYSIS CRS (avoid mid-workflow CRS changes)
 # ============================================================================
-# Use ONE metric CRS for the entire pipeline to avoid:
-# - Repeated raster resampling and value/edge drift
-# - Grid misalignment when combining rasters (wind, bathymetry, masks)
-# - Extra reprojections and performance cost
-# EPSG:3035 = ETRS89-extended / LAEA Europe: metric, equal-area, INSPIRE.
-# Reproject all inputs to this once; keep all processing here; reproject only at export if needed.
+# One metric CRS is used for a whole run, but it is not always EPSG:3035.
+# Europe AOIs use EPSG:3035. Other regions use the local UTM zone.
+# The user can confirm or replace that suggestion. Later steps must use
+# the confirmed CRS, not this Europe constant.
 PROJECT_CRS_METRIC = "EPSG:3035"
 
 # Phase 2: Slope suitability thresholds (degrees).
@@ -126,35 +143,6 @@ MCA_MIN_UNIQUE_ZONAL_VALUES = 3
 # Included criterion weights must sum to 100% (±) before MCA, or auto-normalize.
 MCA_WEIGHT_SUM_TARGET = 100.0
 MCA_WEIGHT_SUM_TOLERANCE = 0.01
-
-
-class RectangleMapTool(QgsMapTool):
-    def __init__(self, canvas, callback):
-        super().__init__(canvas)
-        self.canvas = canvas
-        self.start_point = None
-        self.callback = callback
-
-    def canvasPressEvent(self, event):
-        try:
-            self.start_point = self.toMapCoordinates(event.pos())
-        except Exception:
-            self.start_point = None
-
-    def canvasReleaseEvent(self, event):
-        # Defensive guards: avoid propagating map-tool exceptions into QGIS event loop.
-        if self.start_point is None:
-            return
-        try:
-            end_point = self.toMapCoordinates(event.pos())
-            rect = QgsRectangle(self.start_point, end_point)
-            if rect.isEmpty() or rect.width() <= 0 or rect.height() <= 0:
-                return
-            self.callback(rect)
-        except Exception:
-            return
-        finally:
-            self.start_point = None
 
 
 class AttributeFilterDialog(QDialog):
@@ -340,7 +328,7 @@ class AttributeFilterDialog(QDialog):
                     if hasattr(Qt, 'ItemDataRole'):
                         item.setData(Qt.ItemDataRole.UserRole, volts)
                     else:
-                        item.setData(Qt.UserRole, volts)
+                        item.setData(Qt.ItemDataRole.UserRole, volts)
                 except Exception:
                     item.setData(256, volts)  # UserRole = 256
                 self.value_list.addItem(item)
@@ -365,7 +353,7 @@ class AttributeFilterDialog(QDialog):
                 if hasattr(Qt, 'ItemDataRole'):
                     item.setData(Qt.ItemDataRole.UserRole, value)
                 else:
-                    item.setData(Qt.UserRole, value)
+                    item.setData(Qt.ItemDataRole.UserRole, value)
             except Exception:
                 item.setData(256, value)  # UserRole = 256
             self.value_list.addItem(item)
@@ -378,7 +366,7 @@ class AttributeFilterDialog(QDialog):
                 if hasattr(Qt, 'ItemFlag'):
                     item_is_user_checkable = Qt.ItemFlag.ItemIsUserCheckable
                 elif hasattr(Qt, 'ItemIsUserCheckable'):
-                    item_is_user_checkable = Qt.ItemIsUserCheckable
+                    item_is_user_checkable = Qt.ItemFlag.ItemIsUserCheckable
                 else:
                     item_is_user_checkable = 0x0001
             except (AttributeError, TypeError):
@@ -388,7 +376,7 @@ class AttributeFilterDialog(QDialog):
                 if hasattr(Qt, 'CheckState'):
                     checked = Qt.CheckState.Checked
                 else:
-                    checked = Qt.Checked
+                    checked = Qt.CheckState.Checked
             except (AttributeError, TypeError):
                 checked = 2
             
@@ -415,11 +403,8 @@ class AttributeFilterDialog(QDialog):
         qt_constants = self.get_qt_constants()
         try:
             from qgis.PyQt.QtCore import Qt
-            if hasattr(Qt, 'CheckState'):
-                unchecked = Qt.CheckState.Unchecked
-            else:
-                unchecked = Qt.Unchecked
-        except:
+            unchecked = Qt.CheckState.Unchecked
+        except (ImportError, AttributeError):
             unchecked = 0
         
         for i in range(self.value_list.count()):
@@ -461,7 +446,7 @@ class AttributeFilterDialog(QDialog):
                 if hasattr(Qt, 'ItemDataRole'):
                     data_val = item.data(Qt.ItemDataRole.UserRole)
                 else:
-                    data_val = item.data(Qt.UserRole)
+                    data_val = item.data(Qt.ItemDataRole.UserRole)
             except Exception:
                 data_val = item.data(256)  # UserRole = 256
             if data_val is None:
@@ -522,12 +507,21 @@ class WindSuitability:
         self.iface = iface
         self.canvas = iface.mapCanvas()
         self.plugin_dir = os.path.dirname(__file__)
-        self.dlg = None
+        self.dlg = None  # shared WindSuitabilityPanel (legacy attribute name)
+        self.panel = None
+        self.window_host = None
+        self.dock_host = None
+        self._ui_initialized = False
+        self._active_presentation_mode = None
+        self._host_closing_wired = False
         self.action = None
         self.tool_rectangle = None
         self.tool_polygon = None
         self.aoi_extent = None  # QgsRectangle in analysis CRS (see self.analysis_crs)
-        self.analysis_crs = None  # QgsCoordinateReferenceSystem chosen from AOI; not map canvas CRS
+        self.analysis_crs = None  # Confirmed metric CRS for this AOI; not the map canvas CRS
+        self.analysis_crs_user_override = False
+        # Tests set this True so AOI creation does not open the confirmation dialog.
+        self._skip_analysis_crs_prompt = False
         # self.rubber_band = None  # Remove this
         self._last_rubber_band = None
         self.germany_wind_path = os.path.join(self.plugin_dir, "data", "germany_windspeed.tif")
@@ -566,6 +560,14 @@ class WindSuitability:
         self.user_aoi_layer = None  # memory QgsVectorLayer, exactly one polygon feature
         self.user_aoi_layer_id = None
         self.final_aoi_layer = None  # MCA / exclusion pipeline final polygon only (not user-drawn AOI)
+        self.final_aoi_validated_path = None  # Actual published AOI GPKG (canonical or immutable fallback)
+        self.mca_score_raster_export_path = None  # Actual published MCA score raster (canonical or fallback)
+        # False after the grid is regenerated, until Run MCA writes scores for that grid.
+        self.mca_scores_are_current = True
+        # Shared equal-interval class breaks from the scored fishnet (one scheme for all comparable views).
+        self._mca_shared_class_min = None
+        self._mca_shared_class_max = None
+        self._mca_shared_class_breaks = None
         self.prospect_polygon_cache = None  # last-resort resolved prospect layer; does not replace final_aoi_layer
         self.mca_output_dir = None  # Stable directory for MCA layer outputs
         self.output_dir = None  # User output folder (parent)
@@ -606,7 +608,7 @@ class WindSuitability:
                 getattr(self, "wind_master_path", None),
             ),
             "WindSuitability",
-            Qgis.Info,
+            Qgis.MessageLevel.Info,
         )
 
     def _aoi_audit_fields(self):
@@ -643,7 +645,7 @@ class WindSuitability:
         rmin = rmax = None
         try:
             stats = lyr.dataProvider().bandStatistics(
-                1, QgsRasterBandStats.All, lyr.extent(), 0
+                1, QgsRasterBandStats.Stats.All, lyr.extent(), 0
             )
             rmin = float(stats.minimumValue)
             rmax = float(stats.maximumValue)
@@ -679,7 +681,7 @@ class WindSuitability:
             "=" * 60,
         ]
         block = "\n".join(lines)
-        QgsMessageLog.logMessage(block, "WindSuitability", Qgis.Info)
+        QgsMessageLog.logMessage(block, "WindSuitability", Qgis.MessageLevel.Info)
         print(block)
 
     def _clip_audit_compare_value(self, field, val_a, val_b):
@@ -740,7 +742,7 @@ class WindSuitability:
             lines.append("All compared fields are SAME (min/max difference is NOT explained by these inputs).")
         lines.append("#" * 60)
         block = "\n".join(lines)
-        QgsMessageLog.logMessage(block, "WindSuitability", Qgis.Info)
+        QgsMessageLog.logMessage(block, "WindSuitability", Qgis.MessageLevel.Info)
         print(block)
         return changed
 
@@ -817,14 +819,21 @@ class WindSuitability:
         self._last_rubber_band = None
         # Clean up temporary files when plugin is unloaded
         self.cleanup_temp_files()
-        self.iface.removePluginMenu(self.tr("&Wind Site Select"), self.action)
-        self.iface.removeToolBarIcon(self.action)
+        self._teardown_presentation_hosts()
+        try:
+            self.iface.removePluginMenu(self.tr("&Wind Site Select"), self.action)
+        except Exception as _be_exc:
+            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:unload_menu")
+        try:
+            self.iface.removeToolBarIcon(self.action)
+        except Exception as _be_exc:
+            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:unload_toolbar")
 
     def clear_rubber_band(self):
         if self._last_rubber_band:
             try:
                 if self.canvas and hasattr(self.canvas, 'scene') and self.canvas.scene():
-                    self._last_rubber_band.reset(QgsWkbTypes.PolygonGeometry)
+                    self._last_rubber_band.reset(QgsWkbTypes.GeometryType.PolygonGeometry)
                     self.canvas.scene().removeItem(self._last_rubber_band)
             except Exception as _be_exc:
                 _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L828")
@@ -1145,27 +1154,86 @@ class WindSuitability:
                 return False, "GPKG feature count {} < required {}".format(fc, min_features)
         return True, ""
 
-    def _publish_raster_to_path(self, staging_path, final_path, reference_path=None, byte_suitability=True):
-        """Publish raster: prefer _replace_raster_atomically; validate staging first."""
+    def _publish_raster_to_path(
+        self,
+        staging_path,
+        final_path,
+        reference_path=None,
+        byte_suitability=True,
+        allow_immutable_fallback=True,
+        fingerprint=None,
+    ):
+        """
+        Publish raster via atomic replace with optional Windows-safe unique-path fallback.
+
+        Returns:
+            (ok, err, published_path)
+        """
         staging = self._normalize_path(staging_path)
         final = self._normalize_path(final_path)
-        if byte_suitability:
-            ok, err = self._validate_byte_suitability_raster(staging, reference_path=reference_path)
-            if not ok:
-                return False, err
-        else:
-            if not staging or not os.path.isfile(staging):
+
+        def _validate(path):
+            if byte_suitability:
+                return self._validate_byte_suitability_raster(path, reference_path=reference_path)
+            if not path or not os.path.isfile(path):
                 return False, "Staging raster missing"
-        # Close handles before replace
+            try:
+                if os.path.getsize(path) <= 0:
+                    return False, "Staging raster is empty"
+            except OSError as exc:
+                return False, str(exc)
+            # Reopen via QGIS provider to confirm readability after writers are closed.
+            try:
+                rl = QgsRasterLayer(path, "ws_pub_validate", "gdal")
+                if not rl.isValid():
+                    return False, "Staging raster cannot be reopened as QgsRasterLayer"
+                if rl.width() <= 0 or rl.height() <= 0:
+                    return False, "Staging raster has invalid dimensions"
+            except Exception as exc:
+                return False, "Staging raster reopen failed: {}".format(exc)
+            return True, ""
+
+        ok_v, err_v = _validate(staging)
+        if not ok_v:
+            return False, err_v, None
+
+        # Close owned handles; release only plugin-owned layers that lock the destination.
         try:
             self._release_path_handles(staging)
+            self._release_path_handles(final)
         except Exception as _be_exc:
-            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L1161")
+            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_publish_raster_to_path:release")
+        try:
+            self._remove_plugin_owned_raster_layers_for_disk_path(final)
+        except Exception as _be_exc:
+            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_publish_raster_to_path:remove_owned")
         try:
             self._release_path_handles(final)
         except Exception as _be_exc:
-            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L1165")
-        return self._replace_raster_atomically(staging, final)
+            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_publish_raster_to_path:release2")
+
+        def _replace(src, dst):
+            return self._replace_raster_atomically(src, dst)
+
+        ok, err, published, used_fb = _rl.publish_raster_with_immutable_fallback(
+            staging,
+            final,
+            validate_fn=_validate,
+            allow_immutable_fallback=bool(allow_immutable_fallback),
+            fingerprint=fingerprint,
+            replace_fn=_replace,
+        )
+        if used_fb and published:
+            try:
+                self.log_mca_message(
+                    "  NOTE: Stable raster path locked; published immutable fallback:\n"
+                    "    {}\n"
+                    "  Previous file left unchanged:\n"
+                    "    {}".format(published, final)
+                )
+            except Exception as _be_exc:
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_publish_raster_to_path:log_fb")
+        return ok, err, published
 
     def _publish_gpkg_to_path(
         self,
@@ -1174,11 +1242,17 @@ class WindSuitability:
         min_features=0,
         expected_layers=None,
         is_compatibility_alias=False,
+        allow_immutable_fallback=True,
+        fingerprint=None,
     ):
         """
         Publish staged GPKG to final path with WAL checkpoint + sqlite validation.
-        Never deletes destination before success. Aborts if destination has -wal/-shm.
-        For compatibility aliases, failure leaves the canonical run output intact.
+        Never deletes destination before success. Aborts if destination has -wal/-shm
+        unless an immutable unique-path fallback is allowed (default for run outputs).
+
+        Returns:
+            (ok, err, published_path) — published_path is the file consumers must use
+            (canonical or unique fallback). None when publication failed.
         """
         staging = self._normalize_path(staging_path)
         final = self._normalize_path(final_path)
@@ -1192,32 +1266,45 @@ class WindSuitability:
             self._release_path_handles(staging)
             self._release_path_handles(final)
         except Exception as _be_exc:
-            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L1193")
+            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_publish_gpkg_to_path:release_pre")
 
-        # After staging is valid, release plugin-owned layers on the destination path
-        # so Windows can replace. Removing TOC layers does not guarantee every lock is gone.
+        # Release only plugin-owned layers on the destination path so Windows can replace.
+        # Removing TOC layers does not guarantee every lock is gone; unique fallback covers that.
         try:
-            self._remove_vector_layers_for_disk_path(final)
+            self._remove_plugin_owned_vector_layers_for_disk_path(final)
         except Exception as _be_exc:
-            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L1200")
+            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_publish_gpkg_to_path:remove_plugin")
         try:
             self._release_path_handles(final)
         except Exception as _be_exc:
-            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L1204")
+            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_publish_gpkg_to_path:release_post")
 
-        ok, err = _rl.publish_gpkg_atomic(
+        use_fallback = bool(allow_immutable_fallback) and not bool(is_compatibility_alias)
+        ok, err, published, used_fb = _rl.publish_gpkg_with_immutable_fallback(
             staging,
             final,
             validate_fn=_validate,
             expected_layers=expected_layers,
             min_features=min_features if min_features else None,
             allow_destination_sidecars=False,
+            allow_immutable_fallback=use_fallback,
+            fingerprint=fingerprint,
         )
+        if used_fb and published:
+            try:
+                self.log_mca_message(
+                    "  NOTE: Stable GPKG path locked; published immutable fallback:\n"
+                    "    {}\n"
+                    "  Previous file left unchanged:\n"
+                    "    {}".format(published, final)
+                )
+            except Exception as _be_exc:
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_publish_gpkg_to_path:log_fb")
         if not ok and is_compatibility_alias:
             return False, (
                 "Compatibility alias not updated (canonical run output unchanged): {}"
-            ).format(err)
-        return ok, err
+            ).format(err), None
+        return ok, err, published
 
     def _release_path_handles(self, path):
         """Best-effort close of GDAL/QGIS handles for a disk path (does not remove project layers)."""
@@ -1230,12 +1317,63 @@ class WindSuitability:
                 if hasattr(gdal, "InvalidateCache"):
                     gdal.InvalidateCache()
             except Exception as _be_exc:
-                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L1231")
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_release_path_handles:InvalidateCache")
             try:
                 ds = gdal.OpenEx(path_n, gdal.OF_READONLY)
                 ds = None
             except Exception as _be_exc:
-                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L1236")
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_release_path_handles:OpenEx")
+            try:
+                # Prefer closing any OGR datasource handle we can open briefly.
+                of_flags = getattr(gdal, "OF_READONLY", 0)
+                if hasattr(gdal, "OF_VECTOR"):
+                    of_flags = of_flags | gdal.OF_VECTOR
+                ds2 = gdal.OpenEx(path_n, of_flags)
+                if ds2 is not None:
+                    ds2 = None
+            except Exception as _be_exc:
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_release_path_handles:OpenEx_vector")
+
+    def _copy_raster_alias(self, source_path, alias_path):
+        """
+        Copy a published run raster to the results/ alias.
+
+        os.replace would move the run file onto the alias and leave the manifest
+        path empty, so MCA can no longer find spatial_filtered.tif.
+        """
+        src = self._normalize_path(source_path)
+        dst = self._normalize_path(alias_path)
+        if not src or not os.path.isfile(src):
+            return False, "Alias source raster missing: {}".format(source_path)
+        if not dst:
+            return False, "Alias path is empty"
+        if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dst)):
+            return True, ""
+        dest_dir = os.path.dirname(dst) or "."
+        tmp = self._normalize_path(
+            os.path.join(dest_dir, ".ws_alias_{}.tif".format(uuid.uuid4().hex[:8]))
+        )
+        try:
+            os.makedirs(dest_dir, exist_ok=True)
+            shutil.copy2(src, tmp)
+            ok, err = self._replace_raster_atomically(tmp, dst)
+            if not ok:
+                try:
+                    if os.path.isfile(tmp):
+                        os.remove(tmp)
+                except Exception as _be_exc:
+                    _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_copy_raster_alias:tmp")
+                return False, err or "Alias raster replace failed"
+            if not os.path.isfile(src):
+                return False, "Run raster disappeared while updating alias"
+            return True, ""
+        except Exception as exc:
+            try:
+                if tmp and os.path.isfile(tmp):
+                    os.remove(tmp)
+            except Exception as _be_exc:
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_copy_raster_alias:cleanup")
+            return False, str(exc)
 
     def _publish_spatial_run_outputs(
         self,
@@ -1263,20 +1401,28 @@ class WindSuitability:
             durable_excl = self._normalize_path(os.path.join(spatial_dir, self.MERGED_EXCLUDE_MASK_TIF))
 
         # Publish into run directory (new paths — no prior file to preserve inside this run dir)
-        ok, err = self._publish_raster_to_path(
+        ok, err, published_raster = self._publish_raster_to_path(
             staging_raster, durable_raster, reference_path=reference_path, byte_suitability=True
         )
         if not ok:
             return False, err, None
-        ok, err = self._publish_gpkg_to_path(staging_polygons, durable_poly, min_features=0)
+        if published_raster:
+            durable_raster = published_raster
+        ok, err, published_poly = self._publish_gpkg_to_path(
+            staging_polygons, durable_poly, min_features=0
+        )
         if not ok:
             return False, err, None
+        if published_poly:
+            durable_poly = published_poly
         if durable_excl:
-            ok, err = self._publish_raster_to_path(
+            ok, err, published_excl = self._publish_raster_to_path(
                 staging_exclude, durable_excl, reference_path=reference_path, byte_suitability=True
             )
             if not ok:
                 return False, err, None
+            if published_excl:
+                durable_excl = published_excl
 
         # Update manifest first (publication boundary). Aliases refreshed after.
         existing, _ = self._load_current_run_manifest()
@@ -1297,18 +1443,32 @@ class WindSuitability:
         alias_raster = self._normalize_path(os.path.join(results_root, self.SPATIAL_FILTERED_TIF))
         alias_poly = self._normalize_path(os.path.join(results_root, "spatial_final_polygons.gpkg"))
         alias_notes = []
-        ok_a, err_a = self._publish_raster_to_path(
-            durable_raster, alias_raster, reference_path=reference_path, byte_suitability=True
-        )
+        ok_a, err_a = self._copy_raster_alias(durable_raster, alias_raster)
         if not ok_a:
             alias_notes.append("Alias raster not updated: {}".format(err_a))
-        ok_p, err_p = self._publish_gpkg_to_path(
-            durable_poly, alias_poly, min_features=0, is_compatibility_alias=True
+        if (not durable_raster or not os.path.isfile(durable_raster)) and os.path.isfile(alias_raster):
+            try:
+                os.makedirs(os.path.dirname(durable_raster) or ".", exist_ok=True)
+                shutil.copy2(alias_raster, durable_raster)
+            except Exception as copy_exc:
+                alias_notes.append("Run raster missing after alias publish: {}".format(copy_exc))
+                durable_raster = alias_raster
+        ok_p, err_p, _alias_pub = self._publish_gpkg_to_path(
+            durable_poly,
+            alias_poly,
+            min_features=0,
+            is_compatibility_alias=True,
+            allow_immutable_fallback=False,
         )
         if not ok_p:
             alias_notes.append("Alias polygons not updated: {}".format(err_p))
 
-        self.spatial_filter_result_path = durable_raster
+        if durable_raster and os.path.isfile(durable_raster):
+            self.spatial_filter_result_path = durable_raster
+        elif os.path.isfile(alias_raster):
+            self.spatial_filter_result_path = alias_raster
+        else:
+            self.spatial_filter_result_path = durable_raster
         self.spatial_filter_polygons_path = durable_poly
         if durable_excl:
             self.spatial_filter_exclude_mask_path = durable_excl
@@ -1360,8 +1520,14 @@ class WindSuitability:
                 "[WindSuitability] Manifest spatial outputs not restored: AOI mismatch "
                 "(stored={0}, current={1}).".format(stored_aoi, current_aoi),
                 "WindSuitability",
-                Qgis.Warning,
+                Qgis.MessageLevel.Warning,
             )
+        if spatial_ok_for_current_aoi and (not raster or not os.path.isfile(raster)):
+            alias = self._normalize_path(os.path.join(root, self.SPATIAL_FILTERED_TIF))
+            if alias and os.path.isfile(alias) and (
+                not aoi or self._spatial_raster_belongs_to_current_aoi(alias, manifest=data, aoi_layer=aoi)
+            ):
+                raster = alias
         if spatial_ok_for_current_aoi and raster and os.path.isfile(raster):
             self.spatial_filter_result_path = raster
             restored.append("spatial_filter_result_path")
@@ -1472,7 +1638,32 @@ class WindSuitability:
         self._refresh_map_after_raster_layer_added(clipped_layer)
         return clipped_layer
 
-    def _remove_raster_layers_for_disk_path(self, path):
+    def _is_plugin_owned_raster_layer(self, lyr):
+        """True when a raster layer was created/managed by this plugin (safe to release for republish)."""
+        if lyr is None or not isinstance(lyr, QgsRasterLayer):
+            return False
+        try:
+            if lyr.customProperty("wind_site_select_owned"):
+                return True
+            if lyr.customProperty("wind_plugin_hidden"):
+                return True
+            name = (lyr.name() or "").lower()
+            owned_needles = (
+                "mca score raster",
+                "mca score",
+                "spatial_filtered",
+                "wind master",
+                "prospect",
+                "suitability",
+                "criterion_",
+            )
+            if any(n in name for n in owned_needles):
+                return True
+        except Exception as _be_exc:
+            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_is_plugin_owned_raster_layer")
+        return False
+
+    def _remove_raster_layers_for_disk_path(self, path, plugin_owned_only=False):
         """Remove QgsRasterLayer instances using this file so re-add reads fresh data from disk (avoids stale cache)."""
         if not path:
             return
@@ -1489,20 +1680,55 @@ class WindSuitability:
             if not isinstance(lyr, QgsRasterLayer):
                 continue
             try:
+                if plugin_owned_only and not self._is_plugin_owned_raster_layer(lyr):
+                    continue
                 src = lyr.source() or ""
                 src_path = (src.split("|")[0]).strip().strip('"')
                 abs_src = os.path.normcase(os.path.abspath(self._normalize_path(src_path).replace("/", os.sep)))
                 if abs_src == abs_target:
                     QgsProject.instance().removeMapLayer(lid)
             except Exception as _be_exc:
-                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L1496")
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_remove_raster_layers_for_disk_path")
                 continue
         try:
             QCoreApplication.processEvents()
         except Exception as _be_exc:
-            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L1500")
+            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_remove_raster_layers_for_disk_path:events")
 
-    def _remove_vector_layers_for_disk_path(self, path):
+    def _remove_plugin_owned_raster_layers_for_disk_path(self, path):
+        """Release only plugin-owned rasters referencing path; never remove unrelated user layers."""
+        self._remove_raster_layers_for_disk_path(path, plugin_owned_only=True)
+
+    def _is_plugin_owned_vector_layer(self, lyr):
+        """True when the layer was created/managed by this plugin (safe to release for republish)."""
+        if lyr is None or not isinstance(lyr, QgsVectorLayer):
+            return False
+        try:
+            if lyr.customProperty("wind_plugin_hidden"):
+                return True
+            if lyr.customProperty("wind_plugin_intermediate"):
+                return True
+            if lyr.customProperty("wind_plugin_final_output"):
+                return True
+            if lyr.customProperty("wind_site_select_owned"):
+                return True
+            name = (lyr.name() or "").lower()
+            owned_needles = (
+                "final aoi",
+                "aoi reprojected",
+                "aoi fixed",
+                "mca grid",
+                "mca suitability",
+                "analysis grid",
+                "sampled",
+            )
+            if any(n in name for n in owned_needles):
+                return True
+        except Exception as _be_exc:
+            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_is_plugin_owned_vector_layer")
+        return False
+
+    def _remove_vector_layers_for_disk_path(self, path, plugin_owned_only=False):
         """Remove QgsVectorLayer instances whose primary source path matches disk path."""
         if not path:
             return
@@ -1515,6 +1741,8 @@ class WindSuitability:
             if not isinstance(lyr, QgsVectorLayer):
                 continue
             try:
+                if plugin_owned_only and not self._is_plugin_owned_vector_layer(lyr):
+                    continue
                 src = self._layer_source_path(lyr)
                 if not src:
                     continue
@@ -1522,12 +1750,17 @@ class WindSuitability:
                 if abs_src == abs_target:
                     QgsProject.instance().removeMapLayer(lid)
             except Exception as _be_exc:
-                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L1522")
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_remove_vector_layers_for_disk_path")
                 continue
         try:
             QCoreApplication.processEvents()
         except Exception as _be_exc:
-            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L1526")
+            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_remove_vector_layers_for_disk_path:events")
+        self._clear_stale_layer_ref("final_aoi_layer")
+
+    def _remove_plugin_owned_vector_layers_for_disk_path(self, path):
+        """Release only plugin-owned layers referencing path; never remove unrelated user layers."""
+        self._remove_vector_layers_for_disk_path(path, plugin_owned_only=True)
 
     def _refresh_map_after_raster_layer_added(self, raster_layer):
         try:
@@ -1563,7 +1796,7 @@ class WindSuitability:
             if isinstance(value, QVariant):
                 if value.isNull():
                     return None
-                if value.canConvert(QVariant.Double):
+                if value.canConvert(QMetaType.Type.Double):
                     return float(value.toDouble()[0])
                 value = str(value)
             if isinstance(value, str):
@@ -1583,17 +1816,21 @@ class WindSuitability:
     def _resolve_output_raster_path(self, user_text, default_stem, suffix=".tif"):
         """
         Respect user path from line edit when provided.
-        If empty, use results (or temp) with a timestamped default name.
-        If user_text is a directory, place default_stem_TIMESTAMP.tif inside it.
+        If empty, use results (or temp) with a timestamped + unique default name
+        so two auto-runs within the same second cannot collide.
+        If user_text is a directory, place default_stem_TIMESTAMP_UID.tif inside it.
         """
         v = (user_text or "").strip()
         self.ensure_output_dirs(self.output_dir or self.get_plugin_temp_dir())
         base_dir = self.get_plugin_results_dir()
+        unique_name = "{}_{}_{}{}".format(
+            default_stem, self._output_timestamp(), uuid.uuid4().hex[:6], suffix
+        )
         if not v:
-            return self._normalize_path(os.path.join(base_dir, f"{default_stem}_{self._output_timestamp()}{suffix}"))
+            return self._normalize_path(os.path.join(base_dir, unique_name))
         v = self._normalize_path(v)
         if os.path.isdir(v):
-            return self._normalize_path(os.path.join(v, f"{default_stem}_{self._output_timestamp()}{suffix}"))
+            return self._normalize_path(os.path.join(v, unique_name))
         d = os.path.dirname(v)
         if d and not os.path.exists(d):
             try:
@@ -1601,6 +1838,103 @@ class WindSuitability:
             except OSError as _be_exc:
                 _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L1598")
         return v
+
+    def _publish_analysis_raster_result(
+        self,
+        temp_output,
+        output_path,
+        *,
+        reference_path=None,
+        line_edit_attr=None,
+        layer_title=None,
+        symbology_color_key="green",
+        dialog_title=None,
+    ):
+        """
+        Publish a Wind/DEM analysis Byte raster with Windows-safe immutable fallback.
+
+        Keeps a previously loaded QGIS layer intact when the canonical path is locked
+        by publishing to a unique sibling path instead of asking the user to remove layers.
+        """
+        requested = self._normalize_path(output_path)
+        ok, err, published = self._publish_raster_to_path(
+            temp_output,
+            requested,
+            reference_path=reference_path,
+            byte_suitability=True,
+            allow_immutable_fallback=True,
+            fingerprint=uuid.uuid4().hex[:8],
+        )
+        if not ok or not published:
+            QMessageBox.critical(
+                self.dlg,
+                dialog_title or self.tr("Analysis"),
+                self.tr("Failed to write analysis output to:\n{0}\n\n{1}").format(
+                    requested, err or ""
+                ),
+            )
+            return None
+
+        published = self._normalize_path(published)
+        if published != requested:
+            # Canonical path stayed locked (typically an open previous result layer).
+            if line_edit_attr and hasattr(self.dlg, line_edit_attr):
+                getattr(self.dlg, line_edit_attr).setText(published)
+            try:
+                self.iface.messageBar().pushMessage(
+                    dialog_title or self.tr("Wind Site Select"),
+                    self.tr(
+                        "Previous result file was still open. "
+                        "Wrote a new unique output and kept the earlier layer:\n{0}"
+                    ).format(published),
+                    level=Qgis.MessageLevel.Info,
+                    duration=8,
+                )
+            except Exception as _be_exc:
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_publish_analysis_raster_result:msg")
+        else:
+            # Successful replace of the requested path — drop layers that pointed at it.
+            self._remove_raster_layers_for_disk_path(published)
+
+        layer = QgsRasterLayer(
+            published,
+            self._unique_map_layer_name(layer_title or self.tr("Analysis")),
+        )
+        if layer.isValid():
+            qt_constants = self.get_qt_constants()
+            color = qt_constants.get(symbology_color_key, qt_constants.get("green"))
+            self.apply_binary_symbology(layer, color, self.tr("Suitable"))
+            QgsProject.instance().addMapLayer(layer)
+            self._refresh_map_after_raster_layer_added(layer)
+        else:
+            QMessageBox.warning(
+                self.dlg,
+                dialog_title or self.tr("Analysis"),
+                self.tr("Output was written but failed to load in QGIS:\n{0}").format(published),
+            )
+        return published
+
+    def _byte_binary_analysis_output(self, calc_path, master_path, stem):
+        """
+        Convert a threshold calculator raster to the published Byte contract.
+
+        gdal:rastercalculator RTYPE 1 is Int16, not Byte. Wind and DEM analysis
+        publish only Byte rasters with NoData 255, so the calculator result is
+        normalized before publication.
+        """
+        byte_path = self._normalize_path(
+            os.path.join(
+                self.get_plugin_temp_dir(),
+                "{}_{}.tif".format(stem, uuid.uuid4().hex[:8]),
+            )
+        )
+        self._release_and_remove_path(byte_path)
+        ok, err = self._normalize_processing_result_to_binary_byte(
+            calc_path, byte_path, reference_path=master_path
+        )
+        if not ok:
+            return None, err or self.tr("Could not convert analysis output to a Byte raster.")
+        return byte_path, ""
 
     def _log_plugin_session_reset(self, mca_criteria_count=0):
         """Debug log for session reset (QgsMessageLog + stdout)."""
@@ -1615,7 +1949,7 @@ class WindSuitability:
         ]
         msg = "\n".join(lines)
         try:
-            QgsMessageLog.logMessage(msg, "WindSuitability", Qgis.Info)
+            QgsMessageLog.logMessage(msg, "WindSuitability", Qgis.MessageLevel.Info)
         except Exception as _be_exc:
             _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L1616")
         print(msg)
@@ -1650,7 +1984,7 @@ class WindSuitability:
             return
         for row_info in list(self.spatial_filter_rows):
             try:
-                self.remove_excluded_layer_row(row_info)
+                self.remove_excluded_layer_row(row_info, ensure_placeholder=False)
             except Exception as _be_exc:
                 _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L1651")
         for row_info in list(self.preferred_layer_rows):
@@ -1703,14 +2037,7 @@ class WindSuitability:
         spin_grid = getattr(d, "spin_grid_size", None)
         if spin_grid is not None:
             spin_grid.setValue(int(MCA_RESOLUTION))
-        for spin_name, val in (
-            ("spinSlopeGood", GOOD_SLOPE_THRESHOLD),
-            ("spinSlopeModerate", MODERATE_SLOPE_THRESHOLD),
-            ("spinSlopeMax", MAX_SLOPE_THRESHOLD),
-        ):
-            w = getattr(d, spin_name, None)
-            if w is not None:
-                w.setValue(float(val))
+        self._ensure_ordered_slope_thresholds(force_defaults=True)
         combo_grid_method = getattr(d, "combo_grid_value_method", None)
         if combo_grid_method is not None and isinstance(combo_grid_method, QComboBox):
             try:
@@ -1719,7 +2046,7 @@ class WindSuitability:
             finally:
                 combo_grid_method.blockSignals(False)
         self.grid_sampling_method = "mean"
-        for chk_name in ("chk_export_ranked_grid", "chk_export_ranked_polygons", "chk_export_mca_csv"):
+        for chk_name in ("chk_export_mca_csv",):
             chk = getattr(d, chk_name, None)
             if chk is not None:
                 chk.setChecked(False)
@@ -1729,6 +2056,7 @@ class WindSuitability:
             d.txt_mca_log.clear()
         lbl_grid = getattr(d, "lbl_grid_info", None)
         if lbl_grid is not None:
+            lbl_grid.setStyleSheet("")
             lbl_grid.setText(
                 self.tr("Grid info will appear here after generating the grid.")
             )
@@ -1761,7 +2089,13 @@ class WindSuitability:
         self.user_aoi_layer_id = None
         self.aoi_extent = None
         self.analysis_crs = None
+        self.analysis_crs_user_override = False
         self.final_aoi_layer = None
+        self.final_aoi_validated_path = None
+        self.mca_score_raster_export_path = None
+        self._mca_shared_class_min = None
+        self._mca_shared_class_max = None
+        self._mca_shared_class_breaks = None
         self.prospect_polygon_cache = None
         self.aoi_master_layer = None
 
@@ -1800,6 +2134,7 @@ class WindSuitability:
         self.mca_suitability_map_layer = None
         self.mca_suitability_map_layer_id = None
         self.mca_suitability_map_path = None
+        self.mca_scores_are_current = False
         self.grid_sampling_method = "mean"
         # Keep run identity fields; manifest on disk is the durable source of truth.
         self._mca_criteria_restored = False
@@ -1809,6 +2144,7 @@ class WindSuitability:
 
         if reset_ui and self.dlg:
             self._reset_dialog_ui_to_defaults()
+            self._refresh_analysis_crs_label()
 
         self._log_plugin_session_reset(mca_criteria_count=mca_criteria_before)
 
@@ -1820,7 +2156,7 @@ class WindSuitability:
                         "Session reset. Workflow fields and in-memory paths were cleared. "
                         "Files already saved on disk are unchanged."
                     ),
-                    level=Qgis.Info,
+                    level=Qgis.MessageLevel.Info,
                     duration=5,
                 )
             except Exception as _be_exc:
@@ -1859,6 +2195,8 @@ class WindSuitability:
         self.aoi_master_layer = None
         self.aoi_extent = None
         self.analysis_crs = None
+        self.analysis_crs_user_override = False
+        self._refresh_analysis_crs_label()
         self.invalidate_all_excluded_layer_caches()
 
 
@@ -1885,7 +2223,7 @@ class WindSuitability:
             "[WindSuitability] Invalidated Spatial Filtering session state ({0}). "
             "Previous master was: {1}".format(reason, prev_spatial or "None"),
             "WindSuitability",
-            Qgis.Info,
+            Qgis.MessageLevel.Info,
         )
 
     def _manifest_aoi_identity(self, manifest=None):
@@ -2240,7 +2578,7 @@ class WindSuitability:
                     QgsMessageLog.logMessage(
                         "[WindSuitability] Temp cleanup skipped (locked): {}".format(path),
                         "WindSuitability",
-                        Qgis.Warning,
+                        Qgis.MessageLevel.Warning,
                     )
                 except Exception as _be_exc:
                     _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L2242")
@@ -2261,7 +2599,7 @@ class WindSuitability:
                                 QgsMessageLog.logMessage(
                                     "[WindSuitability] Staging cleanup: {}".format(msg),
                                     "WindSuitability",
-                                    Qgis.Warning,
+                                    Qgis.MessageLevel.Warning,
                                 )
                         elif os.path.isfile(child):
                             _safe_remove_file(child)
@@ -2619,18 +2957,287 @@ class WindSuitability:
             QMessageBox.information(self.dlg, "Cleanup Complete", 
                                   "No temporary files found to clean up.")
 
+    # ------------------------------------------------------------------
+    # Dual presentation mode (standalone window / docked panel)
+    # ------------------------------------------------------------------
+
+    def _get_preferred_ui_mode(self):
+        try:
+            raw = QSettings().value(UI_MODE_SETTINGS_KEY, UI_MODE_DEFAULT)
+        except Exception:
+            raw = UI_MODE_DEFAULT
+        return normalize_ui_mode(raw)
+
+    def _set_preferred_ui_mode(self, mode):
+        mode = normalize_ui_mode(mode)
+        try:
+            QSettings().setValue(UI_MODE_SETTINGS_KEY, mode)
+        except Exception as _be_exc:
+            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_set_preferred_ui_mode")
+        self._active_presentation_mode = mode
+        return mode
+
+    def _teardown_presentation_hosts(self):
+        """Detach shared panel and destroy window/dock hosts on plugin unload."""
+        panel = self.panel if self.panel is not None else self.dlg
+        try:
+            if panel is not None:
+                try:
+                    panel.presentationModeChangeRequested.disconnect(self._on_presentation_mode_requested)
+                except Exception as _be_exc:
+                    _rl.best_effort_ignore(_be_exc, "wind_suitability.py:teardown_mode_signal")
+        except Exception as _be_exc:
+            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:teardown_mode_signal_outer")
+
+        if self.window_host is not None:
+            try:
+                self.window_host.hostClosing.disconnect(self._on_host_closing_persist)
+            except Exception as _be_exc:
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:teardown_window_signal")
+            try:
+                self.window_host.set_panel(None)
+            except Exception as _be_exc:
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:teardown_window_panel")
+            try:
+                self.window_host.hide()
+                self.window_host.deleteLater()
+            except Exception as _be_exc:
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:teardown_window_delete")
+            self.window_host = None
+
+        if self.dock_host is not None:
+            try:
+                self.dock_host.hostClosing.disconnect(self._on_host_closing_persist)
+            except Exception as _be_exc:
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:teardown_dock_signal")
+            try:
+                self.dock_host.set_panel(None)
+            except Exception as _be_exc:
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:teardown_dock_panel")
+            try:
+                remove = getattr(self.iface, "removeDockWidget", None)
+                if callable(remove):
+                    remove(self.dock_host)
+            except Exception as _be_exc:
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:teardown_remove_dock")
+            try:
+                self.dock_host.hide()
+                self.dock_host.deleteLater()
+            except Exception as _be_exc:
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:teardown_dock_delete")
+            self.dock_host = None
+
+        if panel is not None:
+            try:
+                panel.setParent(None)
+                panel.deleteLater()
+            except Exception as _be_exc:
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:teardown_panel_delete")
+        self.panel = None
+        self.dlg = None
+        self._ui_initialized = False
+        self._active_presentation_mode = None
+        self._host_closing_wired = False
+        self._mca_persist_signals_wired = False
+
+    def _detach_panel_from_hosts(self):
+        panel = self.panel if self.panel is not None else self.dlg
+        if panel is None:
+            return None
+        if self.window_host is not None:
+            try:
+                self.window_host.set_panel(None)
+            except Exception as _be_exc:
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:detach_window")
+        if self.dock_host is not None:
+            try:
+                self.dock_host.set_panel(None)
+            except Exception as _be_exc:
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:detach_dock")
+        try:
+            panel.setParent(None)
+        except Exception as _be_exc:
+            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:detach_parent")
+        return panel
+
+    def _host_is_alive(self, host):
+        """True when a window/dock host wrapper still refers to a live Qt object."""
+        if host is None:
+            return False
+        try:
+            return not sip.isdeleted(host)
+        except (RuntimeError, TypeError) as exc:
+            # SIP can raise when the wrapper is already in a bad state after unload.
+            _rl.best_effort_ignore(exc, "wind_suitability.py:_host_is_alive")
+            return False
+
+    def _ensure_window_host(self):
+        if self._host_is_alive(self.window_host):
+            return self.window_host
+        self.window_host = None
+        parent = None
+        try:
+            parent = self.iface.mainWindow() if self.iface else None
+        except (RuntimeError, AttributeError) as exc:
+            _rl.best_effort_ignore(exc, "wind_suitability.py:_ensure_window_host:mainWindow")
+            parent = None
+        self.window_host = WindSuitabilityWindow(parent=parent)
+        self.window_host.setWindowTitle(self.tr("Wind Site Select"))
+        try:
+            self.window_host.hostClosing.connect(self._on_host_closing_persist)
+        except (RuntimeError, TypeError) as exc:
+            _rl.best_effort_ignore(exc, "wind_suitability.py:window_host_closing")
+        return self.window_host
+
+    def _ensure_dock_host(self):
+        if self._host_is_alive(self.dock_host):
+            return self.dock_host
+        self.dock_host = None
+        parent = None
+        try:
+            parent = self.iface.mainWindow() if self.iface else None
+        except (RuntimeError, AttributeError) as exc:
+            _rl.best_effort_ignore(exc, "wind_suitability.py:_ensure_dock_host:mainWindow")
+            parent = None
+        self.dock_host = WindSuitabilityDock(parent=parent)
+        self.dock_host.setWindowTitle(self.tr("Wind Site Select"))
+        try:
+            self.dock_host.hostClosing.connect(self._on_host_closing_persist)
+        except (RuntimeError, TypeError) as exc:
+            _rl.best_effort_ignore(exc, "wind_suitability.py:dock_host_closing")
+        add_dock = getattr(self.iface, "addDockWidget", None) if self.iface else None
+        if callable(add_dock) and parent is not None:
+            area_enum = getattr(Qt, "DockWidgetArea", None)
+            area = getattr(area_enum, "RightDockWidgetArea", None) if area_enum is not None else None
+            if area is None:
+                area = getattr(Qt, "RightDockWidgetArea", None)
+            if area is not None:
+                try:
+                    add_dock(area, self.dock_host)
+                except (RuntimeError, TypeError) as exc:
+                    _rl.best_effort_ignore(exc, "wind_suitability.py:addDockWidget")
+        return self.dock_host
+
+    def _show_presentation_mode(self, mode):
+        """Reparent the single shared panel into the requested host and show it."""
+        mode = normalize_ui_mode(mode)
+        panel = self.panel if self.panel is not None else self.dlg
+        if panel is None:
+            return
+
+        # Prefer window mode when a dock cannot be attached (headless / missing main window).
+        if mode == UI_MODE_DOCK:
+            parent = None
+            try:
+                parent = self.iface.mainWindow() if self.iface else None
+            except Exception:
+                parent = None
+            if parent is None and not callable(getattr(self.iface, "addDockWidget", None)):
+                mode = UI_MODE_WINDOW
+
+        self._detach_panel_from_hosts()
+
+        if mode == UI_MODE_DOCK:
+            if self.window_host is not None:
+                try:
+                    self.window_host.hide()
+                except Exception as _be_exc:
+                    _rl.best_effort_ignore(_be_exc, "wind_suitability.py:hide_window_for_dock")
+            dock = self._ensure_dock_host()
+            dock.set_panel(panel)
+            try:
+                if hasattr(dock, "setUserVisible"):
+                    dock.setUserVisible(True)
+            except Exception as _be_exc:
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:dock_user_visible")
+            try:
+                dock.setVisible(True)
+            except Exception as _be_exc:
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:dock_set_visible")
+            dock.show()
+            try:
+                dock.raise_()
+            except Exception as _be_exc:
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:dock_raise")
+        else:
+            if self.dock_host is not None:
+                try:
+                    if hasattr(self.dock_host, "setUserVisible"):
+                        self.dock_host.setUserVisible(False)
+                    self.dock_host.hide()
+                except Exception as _be_exc:
+                    _rl.best_effort_ignore(_be_exc, "wind_suitability.py:hide_dock_for_window")
+            window = self._ensure_window_host()
+            window.set_panel(panel)
+            window.show()
+            try:
+                window.raise_()
+                window.activateWindow()
+            except Exception as _be_exc:
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:window_raise")
+
+        self._active_presentation_mode = mode
+        try:
+            panel.set_presentation_mode_selector(mode, emit_signal=False)
+        except Exception as _be_exc:
+            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:sync_mode_selector")
+
+    def _on_presentation_mode_requested(self, mode):
+        mode = normalize_ui_mode(mode)
+        current = normalize_ui_mode(
+            self._active_presentation_mode or self._get_preferred_ui_mode()
+        )
+        if mode == current:
+            # Same mode: ensure host is visible (e.g. dock was closed).
+            self._show_presentation_mode(mode)
+            return
+        self._set_preferred_ui_mode(mode)
+        self._show_presentation_mode(mode)
+
+    def _on_host_closing_persist(self):
+        """Persist MCA criteria when a host is hidden/closed — never reset workflow."""
+        self._persist_current_mca_criteria_if_possible(reason="presentation host close")
+
+    def _active_ui_parent(self):
+        """Best parent for modal child dialogs (active host, else panel, else main window)."""
+        mode = normalize_ui_mode(
+            self._active_presentation_mode or self._get_preferred_ui_mode()
+        )
+        try:
+            if (
+                mode == UI_MODE_DOCK
+                and self._host_is_alive(self.dock_host)
+                and self.dock_host.isVisible()
+            ):
+                return self.dock_host
+            if self._host_is_alive(self.window_host) and self.window_host.isVisible():
+                return self.window_host
+        except RuntimeError as exc:
+            # isVisible() on a host that was deleted between the alive check and the call.
+            _rl.best_effort_ignore(exc, "wind_suitability.py:_active_ui_parent:isVisible")
+        if self.dlg is not None:
+            return self.dlg
+        try:
+            return self.iface.mainWindow() if self.iface else None
+        except (RuntimeError, AttributeError) as exc:
+            _rl.best_effort_ignore(exc, "wind_suitability.py:_active_ui_parent:mainWindow")
+            return None
+
     def run(self):
         self.clear_rubber_band()
         # (Do NOT connect to QgsProject.instance().cleared)
-        first_dialog_init = self.dlg is None
-        dialog_reopening = (
-            not first_dialog_init
-            and self.dlg is not None
-            and not self.dlg.isVisible()
-        )
+        first_dialog_init = self.dlg is None and self.panel is None
+        # Closing/hiding a host must NOT start a new session. Only first init resets.
         if not self.dlg:
-            self.dlg = WindSuitabilityDialog()
+            self.panel = WindSuitabilityPanel()
+            self.dlg = self.panel
             self.dlg.setWindowTitle(self.tr("Wind Site Select"))
+            try:
+                self.dlg.presentationModeChangeRequested.connect(
+                    self._on_presentation_mode_requested
+                )
+            except Exception as _be_exc:
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:mode_signal_connect")
             self.dlg.btnDownloadWind.clicked.connect(self.clip_wind_raster)
             self.dlg.btnDownloadDepth.clicked.connect(self.clip_bathymetry_raster)
             self.dlg.btnRunAnalysis.clicked.connect(self.run_analysis)
@@ -2662,6 +3269,10 @@ class WindSuitability:
             btn_reset = getattr(self.dlg, "btnResetAnalysis", None)
             if btn_reset is not None:
                 btn_reset.clicked.connect(self.reset_analysis_session)
+            btn_crs = getattr(self.dlg, "btn_change_analysis_crs", None)
+            if btn_crs is not None:
+                btn_crs.clicked.connect(self._on_change_analysis_crs_clicked)
+            self._refresh_analysis_crs_label()
             # Powerlines functionality has been integrated into Preferred Layers with filter button
             # Constraint layers functionality removed - using excluded/preferred layers instead
 
@@ -2790,10 +3401,11 @@ class WindSuitability:
             
             # Initialize MCA progress bar to 0 (UI file has default value of 24)
             self.update_mca_progress(0, 100)
+            self._ui_initialized = True
 
-        # Fresh session when the plugin is opened from the menu after the dialog was closed.
-        # Avoid reset while the dialog stays open (toolbar clicked again).
-        if first_dialog_init or dialog_reopening:
+        # Fresh session only on first UI creation for this plugin load.
+        # Hiding a dock / closing the window must not reset workflow state.
+        if first_dialog_init:
             self.reset_plugin_state(reset_ui=True, show_user_message=False)
             # Restore durable paths + MCA criteria after UI defaults (Phase 1.4.3)
             try:
@@ -2801,13 +3413,13 @@ class WindSuitability:
                 QgsMessageLog.logMessage(
                     "[WindSuitability] Manifest restore: {} ({})".format(ok_m, msg_m),
                     "WindSuitability",
-                    Qgis.Info,
+                    Qgis.MessageLevel.Info,
                 )
             except Exception as e:
                 QgsMessageLog.logMessage(
                     "[WindSuitability] Manifest restore failed: {}".format(e),
                     "WindSuitability",
-                    Qgis.Warning,
+                    Qgis.MessageLevel.Warning,
                 )
             try:
                 self._restore_mca_session_on_dialog_open()
@@ -2815,11 +3427,13 @@ class WindSuitability:
                 QgsMessageLog.logMessage(
                     "[WindSuitability] MCA criteria restore failed: {}".format(e),
                     "WindSuitability",
-                    Qgis.Warning,
+                    Qgis.MessageLevel.Warning,
                 )
 
         self.add_basemap()
-        self.dlg.show()
+        preferred = self._get_preferred_ui_mode()
+        self._set_preferred_ui_mode(preferred)
+        self._show_presentation_mode(preferred)
 
     def _ensure_add_vector_criterion_button(self):
         """Ensure Add Vector Criterion exists even if an older .ui is loaded."""
@@ -2833,7 +3447,7 @@ class WindSuitability:
         try:
             btn = QPushButton(self.tr("Add Vector Criterion..."))
             btn.setObjectName("btn_add_vector_criterion")
-            btn.setMinimumWidth(150)
+            btn.setMinimumWidth(0)
             btn.setToolTip(
                 self.tr(
                     "Browse for a vector file (GPKG, SHP, GeoJSON, …) and convert it "
@@ -3014,10 +3628,35 @@ class WindSuitability:
             layout.addWidget(btn)
             self.dlg.btn_new_mca_analysis = btn
 
+    def _find_existing_mca_suitability_map_in_project(self, disk_path=None):
+        """
+        Return an MCA Suitability Map layer already present in the current QgsProject, or None.
+
+        Matches by disk path when provided, otherwise by the canonical layer name.
+        Does not create layers or read files from disk into the project.
+        """
+        want_path = None
+        if disk_path and os.path.isfile(disk_path):
+            want_path = os.path.normcase(os.path.normpath(self._normalize_path(disk_path)))
+        for cand in QgsProject.instance().mapLayers().values():
+            if not isinstance(cand, QgsVectorLayer) or not self._layer_cpp_alive(cand):
+                continue
+            if want_path:
+                src = self._layer_source_path(cand)
+                if src and os.path.normcase(os.path.normpath(src)) == want_path:
+                    return cand
+            elif cand.name() == MCA_SUITABILITY_MAP_LAYER_NAME:
+                return cand
+        return None
+
     def _restore_mca_session_on_dialog_open(self):
         """
         After UI init/reset: restore criteria from project-scoped QSettings when available.
-        Distinguishes restored configuration from computed score matrices (not restored).
+
+        Does NOT auto-insert historical MCA result layers into QgsProject. Opening the
+        plugin in a new/untitled project must leave the map free of previous outputs.
+        Layers already present in an explicitly opened QGIS project are registered only.
+        Manifest/session file paths remain available for subsequent analysis.
         """
         payload, err = self._load_criteria_from_project_settings()
         if payload:
@@ -3041,28 +3680,25 @@ class WindSuitability:
             elif err:
                 self.log_mca_message("No project-scoped MCA criteria to restore ({})".format(err))
 
-        # Reload MCA result layers from manifest paths when files exist (paths only; no score matrix).
+        # Bind in-memory refs to a layer already in the project; never auto-add from disk/manifest.
         try:
-            if getattr(self, "mca_suitability_map_path", None) and os.path.isfile(self.mca_suitability_map_path):
-                layer = self._load_mca_suitability_map_layer()
-                if layer and self._layer_cpp_alive(layer):
-                    # Do not auto-add duplicates if already present for this path
-                    existing = False
-                    for cand in QgsProject.instance().mapLayers().values():
-                        if isinstance(cand, QgsVectorLayer) and self._layer_cpp_alive(cand):
-                            src = self._layer_source_path(cand)
-                            if src and os.path.normpath(src) == os.path.normpath(self.mca_suitability_map_path):
-                                existing = True
-                                self._register_mca_suitability_map_layer(cand)
-                                break
-                    if not existing:
-                        QgsProject.instance().addMapLayer(layer)
-                        self._register_mca_suitability_map_layer(layer)
-                        self.log_mca_message(
-                            "Restored MCA Suitability Map from current_run manifest (computed scores not in memory)."
-                        )
+            disk_path = getattr(self, "mca_suitability_map_path", None)
+            existing = self._find_existing_mca_suitability_map_in_project(disk_path)
+            if existing is not None:
+                self._register_mca_suitability_map_layer(existing)
+                self.log_mca_message(
+                    "Using MCA Suitability Map already present in the current QGIS project "
+                    "(historical results were not auto-loaded)."
+                )
+            elif disk_path and os.path.isfile(disk_path):
+                self.log_mca_message(
+                    "Previous MCA Suitability Map exists on disk but was not added to the map. "
+                    "Re-run MCA, or add the file manually via Layer → Add Layer. Path: {}".format(
+                        self._normalize_path(disk_path)
+                    )
+                )
         except Exception as e:
-            self.log_mca_message("MCA layer restore skipped: {}".format(e))
+            self.log_mca_message("MCA layer session bind skipped: {}".format(e))
 
     # Constraint layers functions removed - using excluded/preferred layers instead
 
@@ -3074,12 +3710,9 @@ class WindSuitability:
 
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
-        # Use proper enum access for Qt alignment
+        # AlignTop keeps compact cards at the top; Expanding spacer absorbs leftover height.
         try:
-            if hasattr(Qt, 'AlignmentFlag'):
-                layout.setAlignment(Qt.AlignmentFlag.AlignTop)
-            else:
-                layout.setAlignment(Qt.AlignTop)
+            layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         except (AttributeError, TypeError):
             layout.setAlignment(0x0020)  # AlignTop = 0x0020
 
@@ -3117,14 +3750,59 @@ class WindSuitability:
             "QFrame { border: 1px solid #dcdcdc; border-radius: 4px; background-color: %s; }" % bg
         )
 
+    def _spatial_filter_row_has_path(self, row_info):
+        """True when the row has a non-empty configured layer path (may still be invalid on disk)."""
+        if not row_info:
+            return False
+        path = (row_info.get('path') or '').strip()
+        if path:
+            return True
+        line_edit = row_info.get('line_edit')
+        if line_edit is not None:
+            try:
+                return bool((line_edit.text() or '').strip())
+            except Exception as _be_exc:
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_spatial_filter_row_has_path")
+        return False
+
+    def _update_spatial_filter_row_actions(self, row_info):
+        """Enable/disable Subtract/Remove for one spatial-filter card.
+
+        Filter enablement remains owned by browse/prefill validation (do not reopen layers here).
+        Empty placeholders keep Filter and Subtract disabled.
+        """
+        if not row_info:
+            return
+        has_path = self._spatial_filter_row_has_path(row_info)
+
+        filter_button = row_info.get('filter_button')
+        if filter_button is not None and not has_path:
+            filter_button.setEnabled(False)
+
+        subtract_button = row_info.get('subtract_button')
+        if subtract_button is not None:
+            subtract_button.setEnabled(has_path)
+
+        remove_button = row_info.get('remove_button')
+        if remove_button is not None:
+            # Sole empty placeholder is permanent — keep Remove disabled.
+            sole_empty = (len(self.spatial_filter_rows) <= 1) and (not has_path)
+            remove_button.setEnabled(not sole_empty)
+
+    def _refresh_spatial_filter_row_actions(self):
+        """Recompute action enablement for every spatial-filter card."""
+        for info in list(getattr(self, 'spatial_filter_rows', []) or []):
+            self._update_spatial_filter_row_actions(info)
+
     def add_excluded_layer_row(self, prefill=None):
         """
-        Dynamically add a new excluded layer row to the excluded layers layout.
-        Each row contains:
-          - QLineEdit to display the selected file path (read-only)
-          - Browse button to select the file
-          - QDoubleSpinBox to set the buffer distance
-          - Remove button to delete the row
+        Dynamically add a spatial-filter layer card (exclude/include) to the scroll layout.
+
+        The same compact 3-row card is used for the initial empty placeholder and for every
+        subsequently added entry:
+          1) path + Browse + Filter
+          2) Buffer + Role
+          3) Subtract + Remove
         """
         if not hasattr(self.dlg, 'layout_excluded_layers'):
             print("Warning: layout_excluded_layers not available on dialog")
@@ -3137,76 +3815,76 @@ class WindSuitability:
 
         self.configure_excluded_layers_layout()
 
-        row_widget = QFrame(self.dlg)
+        # Parent under scroll contents so geometry follows the scroll area, not the dialog.
+        contents = getattr(self.dlg, 'scrollAreaWidgetContents', None)
+        row_parent = contents if contents is not None else self.dlg
+        row_widget = QFrame(row_parent)
         row_widget.setObjectName(f"excluded_layer_row_{len(self.excluded_layer_rows) + 1}")
         # Use proper enum access for frame shape and shadow
         # The method expects QFrame.Shape enum, not integer
-        try:
-            # Try PyQt6/Qt6 style: QFrame.Shape.StyledPanel
-            if hasattr(QFrame, 'Shape'):
-                row_widget.setFrameShape(QFrame.Shape.StyledPanel)
-                row_widget.setFrameShadow(QFrame.Shadow.Raised)
-            # Try PyQt5 style: QFrame.StyledPanel (direct attribute)
-            elif hasattr(QFrame, 'StyledPanel'):
-                row_widget.setFrameShape(QFrame.StyledPanel)
-                row_widget.setFrameShadow(QFrame.Raised)
-            else:
-                # Last resort: construct enum from value
-                Shape = QFrame.Shape
-                Shadow = QFrame.Shadow
-                row_widget.setFrameShape(Shape(1))  # StyledPanel = 1
-                row_widget.setFrameShadow(Shadow(0x0020))  # Raised = 0x0020
-        except (AttributeError, TypeError):
-            # If enum access fails completely, skip these properties
-            # The frame will still function, just without the styled border
-            pass
+        # QGIS 4 / Qt6 frame enums; fall back via hasattr without bare try/except/pass.
+        shape_enum = getattr(QFrame, "Shape", None)
+        shadow_enum = getattr(QFrame, "Shadow", None)
+        if shape_enum is not None and shadow_enum is not None:
+            styled = getattr(shape_enum, "StyledPanel", None)
+            raised = getattr(shadow_enum, "Raised", None)
+            if styled is not None and raised is not None:
+                row_widget.setFrameShape(styled)
+                row_widget.setFrameShadow(raised)
         # Role-based row background (soft pastels): Include = light green, Exclude = light red
         self._apply_spatial_filter_row_role_style(row_widget, "Exclude")
-        row_widget.setMinimumHeight(88)
-        # Use proper enum access for QSizePolicy
-        try:
-            if hasattr(QSizePolicy, 'Policy'):
-                # PyQt6 style
-                row_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            else:
-                # PyQt5 style or fallback
-                row_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        except (AttributeError, TypeError):
-            # Fallback to numeric values: Expanding=7, Fixed=0
-            row_widget.setSizePolicy(7, 0)
+        row_widget.setMinimumHeight(0)
+        # Vertical Maximum (not Minimum): Minimum still allows the card to grow and fill the
+        # scroll viewport, which spreads the three control rows apart (empty-state bug).
+        policy_enum = getattr(QSizePolicy, "Policy", None)
+        if policy_enum is not None:
+            row_widget.setSizePolicy(policy_enum.Expanding, policy_enum.Maximum)
+        else:
+            row_widget.setSizePolicy(7, 4)  # Expanding=7, Maximum=4
 
         row_layout = QVBoxLayout(row_widget)
-        row_layout.setContentsMargins(12, 8, 12, 8)
-        row_layout.setSpacing(8)
+        row_layout.setContentsMargins(8, 8, 8, 8)
+        row_layout.setSpacing(6)
+        align_enum = getattr(Qt, "AlignmentFlag", None)
+        align_top = getattr(align_enum, "AlignTop", None) if align_enum is not None else None
+        if align_top is not None:
+            row_layout.setAlignment(align_top)
+        else:
+            row_layout.setAlignment(0x0020)
+        # Qt6 / PyQt6 scoped enum (QGIS 4+). Do not reference QLayout.SetMinimumSize —
+        # the QGIS Plugin Repository pyqt5_to_pyqt6 checker flags that unscoped form.
+        if callable(getattr(row_layout, "setSizeConstraint", None)):
+            row_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
 
-        top_row_layout = QHBoxLayout()
-        top_row_layout.setSpacing(8)
-        bottom_row_layout = QHBoxLayout()
-        bottom_row_layout.setSpacing(10)
+        # Compact 3-row control layout (avoids horizontal clipping in narrow docks):
+        # 1) path + Browse + Filter
+        # 2) Buffer + Role
+        # 3) Subtract + Remove
+        path_row = QHBoxLayout()
+        path_row.setSpacing(6)
+        opts_row = QHBoxLayout()
+        opts_row.setSpacing(6)
+        actions_row = QHBoxLayout()
+        actions_row.setSpacing(6)
 
         line_edit = QLineEdit(row_widget)
-        line_edit.setPlaceholderText("Select excluded layer...")
+        line_edit.setPlaceholderText("Select excluded / included layer...")
         line_edit.setReadOnly(True)
-        line_edit.setMinimumWidth(180)
-        # Use proper enum access for QSizePolicy
+        line_edit.setMinimumWidth(80)
         try:
-            if hasattr(QSizePolicy, 'Policy'):
-                # PyQt6 style
-                line_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            else:
-                # PyQt5 style or fallback
-                line_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            line_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         except (AttributeError, TypeError):
-            # Fallback to numeric values: Expanding=7, Fixed=0
             line_edit.setSizePolicy(7, 0)
 
         browse_button = QPushButton("Browse", row_widget)
+        browse_button.setObjectName("btn_spatial_row_browse")
         browse_button.setToolTip("Select layer file")
-        browse_button.setFixedWidth(70)
+        browse_button.setMinimumWidth(0)
 
-        filter_button = QPushButton("⚙️ Filter", row_widget)
+        filter_button = QPushButton("Filter", row_widget)
+        filter_button.setObjectName("btn_spatial_row_filter")
         filter_button.setToolTip("Configure attribute filter for this layer")
-        filter_button.setFixedWidth(80)
+        filter_button.setMinimumWidth(0)
         filter_button.setEnabled(False)  # Initially disabled
 
         buffer_spin = QDoubleSpinBox(row_widget)
@@ -3215,33 +3893,18 @@ class WindSuitability:
         buffer_spin.setRange(0.0, 1000000.0)
         buffer_spin.setSingleStep(50.0)
         buffer_spin.setToolTip("Buffer distance in meters")
-        buffer_spin.setFixedWidth(105)
+        buffer_spin.setMinimumWidth(90)
+        buffer_spin.setMaximumWidth(140)
 
-        buffer_label = QLabel("Buffer (m):", row_widget)
-        # Use proper enum access for Qt alignment
+        buffer_label = QLabel("Buffer:", row_widget)
         try:
-            if hasattr(Qt, 'AlignmentFlag'):
-                buffer_label.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight)
-            else:
-                buffer_label.setAlignment(Qt.AlignVCenter | Qt.AlignRight)
+            buffer_label.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight)
         except (AttributeError, TypeError):
-            buffer_label.setAlignment(0x0080 | 0x0002)  # AlignVCenter=0x0080, AlignRight=0x0002
-        # Use proper enum access for QSizePolicy
-        try:
-            if hasattr(QSizePolicy, 'Policy'):
-                buffer_label.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Preferred)
-            else:
-                buffer_label.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)
-        except (AttributeError, TypeError):
-            buffer_label.setSizePolicy(1, 4)  # Minimum=1, Preferred=4
+            buffer_label.setAlignment(0x0080 | 0x0002)
 
-        # Role selector (Exclude / Include) so we can use a unified spatial filter list
         role_label = QLabel("Role:", row_widget)
         try:
-            if hasattr(Qt, 'AlignmentFlag'):
-                role_label.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight)
-            else:
-                role_label.setAlignment(Qt.AlignVCenter | Qt.AlignRight)
+            role_label.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight)
         except Exception:
             role_label.setAlignment(0x0080 | 0x0002)
 
@@ -3249,45 +3912,46 @@ class WindSuitability:
         role_combo.addItems(["Exclude", "Include"])
         role_combo.setCurrentText("Exclude")
         role_combo.setToolTip("Spatial filter role for this layer")
-        role_combo.setFixedWidth(95)
+        role_combo.setMinimumWidth(90)
+        role_combo.setMaximumWidth(140)
 
         subtract_button = QPushButton("Subtract", row_widget)
+        subtract_button.setObjectName("btn_spatial_row_subtract")
         subtract_button.setToolTip("Subtract this layer from the prospect polygon")
-        subtract_button.setFixedWidth(90)
+        subtract_button.setMinimumWidth(0)
+        subtract_button.setEnabled(False)
 
         remove_button = QPushButton("Remove", row_widget)
+        remove_button.setObjectName("btn_spatial_row_remove")
         remove_button.setToolTip("Remove this excluded layer")
-        remove_button.setFixedWidth(80)
+        remove_button.setMinimumWidth(0)
 
-        top_row_layout.addWidget(line_edit, 1)
-        top_row_layout.addWidget(browse_button)
-        top_row_layout.addWidget(filter_button)
+        path_row.addWidget(line_edit, 1)
+        path_row.addWidget(browse_button)
+        path_row.addWidget(filter_button)
 
-        bottom_row_layout.addWidget(buffer_label)
-        bottom_row_layout.addWidget(buffer_spin)
-        bottom_row_layout.addSpacing(8)
-        bottom_row_layout.addWidget(role_label)
-        bottom_row_layout.addWidget(role_combo)
-        # Use proper enum access for QSizePolicy
-        try:
-            if hasattr(QSizePolicy, 'Policy'):
-                bottom_row_layout.addSpacerItem(
-                    QSpacerItem(20, 0, QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-                )
-            else:
-                bottom_row_layout.addSpacerItem(QSpacerItem(20, 0, 7, 1))
-        except (AttributeError, TypeError):
-            bottom_row_layout.addSpacerItem(QSpacerItem(20, 0, 7, 1))
-        bottom_row_layout.addWidget(subtract_button)
-        bottom_row_layout.addWidget(remove_button)
+        opts_row.addWidget(buffer_label)
+        opts_row.addWidget(buffer_spin)
+        opts_row.addSpacing(8)
+        opts_row.addWidget(role_label)
+        opts_row.addWidget(role_combo)
+        opts_row.addStretch(1)
 
-        row_layout.addLayout(top_row_layout)
-        row_layout.addLayout(bottom_row_layout)
+        actions_row.addWidget(subtract_button)
+        actions_row.addWidget(remove_button)
+        actions_row.addStretch(1)
+
+        row_layout.addLayout(path_row, 0)
+        row_layout.addLayout(opts_row, 0)
+        row_layout.addLayout(actions_row, 0)
 
         insert_index = layout.count()
         if self._excluded_layout_spacer is not None:
             insert_index = max(0, insert_index - 1)
-        layout.insertWidget(insert_index, row_widget)
+        try:
+            layout.insertWidget(insert_index, row_widget, 0, Qt.AlignmentFlag.AlignTop)
+        except (AttributeError, TypeError):
+            layout.insertWidget(insert_index, row_widget)
 
         row_info = {
             'widget': row_widget,
@@ -3333,6 +3997,7 @@ class WindSuitability:
         # Register in legacy and unified lists
         self.excluded_layer_rows.append(row_info)
         self.spatial_filter_rows.append(row_info)
+        self._refresh_spatial_filter_row_actions()
 
         return row_info
 
@@ -3390,9 +4055,14 @@ class WindSuitability:
                     filter_button.setEnabled(test_layer.isValid())
 
             self.clear_excluded_layer_cache(row_info)
+            self._refresh_spatial_filter_row_actions()
 
-    def remove_excluded_layer_row(self, row_info):
-        """Remove a specific excluded layer row from the layout and internal tracking."""
+    def remove_excluded_layer_row(self, row_info, ensure_placeholder=True):
+        """Remove a specific spatial-filter card from the layout and internal tracking.
+
+        When the last configured card is removed, one empty placeholder card remains so the
+        Spatial Filter Layers tab never falls back to the old stretched empty container.
+        """
         row_widget = row_info.get('widget')
         if not row_widget or not hasattr(self.dlg, 'layout_excluded_layers'):
             return
@@ -3413,6 +4083,11 @@ class WindSuitability:
         self.excluded_layer_rows = [info for info in self.excluded_layer_rows if info is not row_info]
         self.spatial_filter_rows = [info for info in self.spatial_filter_rows if info is not row_info]
         self.remove_excluded_layer_map_layers(row_info)
+
+        if ensure_placeholder and not self.spatial_filter_rows:
+            self.add_excluded_layer_row()
+        else:
+            self._refresh_spatial_filter_row_actions()
 
     def get_excluded_row_display_name(self, row_info):
         """Get a friendly name for an excluded layer row."""
@@ -3749,7 +4424,7 @@ class WindSuitability:
             QgsMessageLog.logMessage(
                 f"[DEBUG] {label}: already aligned to master grid.",
                 "WindSuitability",
-                Qgis.Info,
+                Qgis.MessageLevel.Info,
             )
             return src
         aligned_path = self._normalize_path(
@@ -3762,7 +4437,7 @@ class WindSuitability:
         QgsMessageLog.logMessage(
             f"[DEBUG] {label}: aligned to master grid for calc.",
             "WindSuitability",
-            Qgis.Info,
+            Qgis.MessageLevel.Info,
         )
         return aligned_path
 
@@ -3921,13 +4596,14 @@ class WindSuitability:
             # Prospect/wind alone are not sufficient for proximity without Spatial Filtering.
             raise RuntimeError(self._proximity_prerequisite_error_message())
 
-        analysis_crs = QgsCoordinateReferenceSystem(PROJECT_CRS_METRIC)
-        if not analysis_crs.isValid() or master_layer.crs().authid() != analysis_crs.authid():
+        analysis_crs = self._metric_analysis_crs()
+        expected = analysis_crs.authid() if analysis_crs is not None and analysis_crs.isValid() else ""
+        if analysis_crs is None or not analysis_crs.isValid() or master_layer.crs().authid() != expected:
             raise RuntimeError(
                 self.tr(
-                    "Proximity Analysis requires a projected metric analysis CRS ({0}). "
+                    "Proximity Analysis requires the confirmed projected analysis CRS ({0}). "
                     "Re-run Spatial Filtering so the master grid uses that CRS."
-                ).format(PROJECT_CRS_METRIC)
+                ).format(expected or self.tr("not set"))
             )
 
         diagnosis = self._diagnose_aoi_master_overlap(master_layer, aoi_layer=aoi)
@@ -3972,8 +4648,10 @@ class WindSuitability:
         Includes CRS, extent, feature count, and a geometry hash so edits to the
         same layer (or switching AOI layers) invalidate prior Spatial Filtering.
         """
+        if aoi_layer is not None and not self._layer_cpp_alive(aoi_layer):
+            aoi_layer = None
         ul = aoi_layer or self.get_user_aoi_layer()
-        if not ul or not ul.isValid():
+        if not self._layer_cpp_alive(ul):
             return None
         try:
             ext = ul.extent()
@@ -4128,7 +4806,7 @@ class WindSuitability:
                     res_x, res_y, info.get("width"), info.get("height")
                 ),
                 "WindSuitability",
-                Qgis.Info,
+                Qgis.MessageLevel.Info,
             )
             try:
                 # Same rule as MCA / exclude rasterization: default GDAL behavior (no -at).
@@ -4162,7 +4840,7 @@ class WindSuitability:
                             _tl.width(), _tl.height()
                         ),
                         "WindSuitability",
-                        Qgis.Info,
+                        Qgis.MessageLevel.Info,
                     )
             except Exception as _be_exc:
                 _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L4164")
@@ -4190,7 +4868,7 @@ class WindSuitability:
                 self._set_raster_nodata(out_path, BINARY_BYTE_NODATA)
             if self.DEBUG_SPATIAL:
                 name = layer_name or (os.path.splitext(os.path.basename(vector_path))[0] if vector_path else "vector")
-                QgsMessageLog.logMessage("[SpatialFilter] Rasterizing layer: {}".format(name), "WindSuitability", Qgis.Info)
+                QgsMessageLog.logMessage("[SpatialFilter] Rasterizing layer: {}".format(name), "WindSuitability", Qgis.MessageLevel.Info)
             return success
         except Exception as e:
             return False
@@ -4214,7 +4892,7 @@ class WindSuitability:
         QgsMessageLog.logMessage(
             "[TRACE] ENTERED _warp_raster_to_reference_grid",
             "WindSuitability",
-            Qgis.Info,
+            Qgis.MessageLevel.Info,
         )
         grid_ref = self._normalize_path(reference_raster_path)
 
@@ -4252,7 +4930,7 @@ class WindSuitability:
                     tr_x, tr_y, w_ref, h_ref
                 ),
                 "WindSuitability",
-                Qgis.Info,
+                Qgis.MessageLevel.Info,
             )
 
             # Inspect input pixel size for diagnostics only; never used for warp.
@@ -4272,13 +4950,13 @@ class WindSuitability:
                     QgsMessageLog.logMessage(
                         "[WindSuitability] Alignment guard: input pixel size ~= master pixel size; forcing master GT -tr anyway.",
                         "WindSuitability",
-                        Qgis.Info,
+                        Qgis.MessageLevel.Info,
                     )
                 else:
                     QgsMessageLog.logMessage(
                         "[WindSuitability] Alignment guard: input pixel size differs from master; overriding with master GT -tr.",
                         "WindSuitability",
-                        Qgis.Info,
+                        Qgis.MessageLevel.Info,
                     )
 
             QgsMessageLog.logMessage(
@@ -4286,7 +4964,7 @@ class WindSuitability:
                     tr_x, tr_y, xmin, ymin, xmax, ymax
                 ),
                 "WindSuitability",
-                Qgis.Info,
+                Qgis.MessageLevel.Info,
             )
             processing.run("gdal:warpreproject", {
                 'INPUT': input_path,
@@ -4308,7 +4986,7 @@ class WindSuitability:
                                 _chk.width(), _chk.height(), w_ref, h_ref
                             ),
                             "WindSuitability",
-                            Qgis.Info,
+                            Qgis.MessageLevel.Info,
                         )
                 except Exception as _be_exc:
                     _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L4310")
@@ -4340,12 +5018,12 @@ class WindSuitability:
                                         QgsMessageLog.logMessage(
                                             "[WindSuitability] Alignment geotransform/origin mismatch with reference grid.",
                                             "WindSuitability",
-                                            Qgis.Warning,
+                                            Qgis.MessageLevel.Warning,
                                         )
                                         raise RuntimeError("Alignment geotransform/origin mismatch with reference grid.")
                             except Exception:
                                 raise
-                        QgsMessageLog.logMessage("[WindSuitability] Raster aligned to target grid.", "WindSuitability", Qgis.Info)
+                        QgsMessageLog.logMessage("[WindSuitability] Raster aligned to target grid.", "WindSuitability", Qgis.MessageLevel.Info)
                         return True
                     got_w = int(out_layer.width())
                     got_h = int(out_layer.height())
@@ -4356,11 +5034,11 @@ class WindSuitability:
                             got_w, got_h, exp_w, exp_h
                         ),
                         "WindSuitability",
-                        Qgis.Warning,
+                        Qgis.MessageLevel.Warning,
                     )
             raise RuntimeError("Alignment output missing or invalid after warp.")
         except Exception as e:
-            QgsMessageLog.logMessage(f"[ERROR] {str(e)}", "WindSuitability", Qgis.Critical)
+            QgsMessageLog.logMessage(f"[ERROR] {str(e)}", "WindSuitability", Qgis.MessageLevel.Critical)
             raise
 
     def _nodata_for_gdal_datatype(self, gdal_datatype, requested_nodata=MCA_NODATA):
@@ -4926,9 +5604,47 @@ class WindSuitability:
                 )
             return False, "\n\n".join(parts)
 
-        try:
-            os.replace(staging, final)
-        except PermissionError as e:
+        attempts = max(1, int(getattr(_rl, "PUBLISH_RETRY_ATTEMPTS", 4) or 4))
+        delay = float(getattr(_rl, "PUBLISH_RETRY_DELAY_SEC", 0.25) or 0.25)
+        last_exc = None
+        replaced = False
+        for attempt in range(attempts):
+            try:
+                os.replace(staging, final)
+                replaced = True
+                break
+            except PermissionError as e:
+                last_exc = e
+            except OSError as e:
+                if _rl.is_lock_or_access_denied(e):
+                    last_exc = e
+                else:
+                    extra = ""
+                    if final_existed and not os.path.isfile(final):
+                        extra = self.tr(
+                            "\nReplacement failed and the previous output is unexpectedly missing:\n{0}"
+                        ).format(final)
+                    elif final_existed and final_size_before is not None:
+                        try:
+                            if os.path.getsize(final) != final_size_before:
+                                extra = self.tr(
+                                    "\nReplacement failed and the previous output size changed unexpectedly:\n{0}"
+                                ).format(final)
+                        except OSError as _be_exc:
+                            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_replace_raster_atomically:size")
+                    return _fail_with_sidecar_restore(
+                        self.tr(
+                            "Cannot replace output. Previous output and any open QGIS layer were left unchanged:\n"
+                            "{0}\n{1}{2}"
+                        ).format(final, e, extra)
+                    )
+            if attempt + 1 < attempts:
+                try:
+                    self._release_path_handles(final)
+                except Exception as _be_exc:
+                    _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_replace_raster_atomically:retry_release")
+                time.sleep(delay * (attempt + 1))
+        if not replaced:
             return _fail_with_sidecar_restore(
                 self.tr(
                     "Cannot replace output (file may be open or locked).\n"
@@ -4936,27 +5652,7 @@ class WindSuitability:
                     "Close or remove the raster layer that uses this file in the Layers panel, "
                     "then retry.\n\n"
                     "Path: {0}\n{1}"
-                ).format(final, e)
-            )
-        except OSError as e:
-            extra = ""
-            if final_existed and not os.path.isfile(final):
-                extra = self.tr(
-                    "\nReplacement failed and the previous output is unexpectedly missing:\n{0}"
-                ).format(final)
-            elif final_existed and final_size_before is not None:
-                try:
-                    if os.path.getsize(final) != final_size_before:
-                        extra = self.tr(
-                            "\nReplacement failed and the previous output size changed unexpectedly:\n{0}"
-                        ).format(final)
-                except OSError as _be_exc:
-                    _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L4950")
-            return _fail_with_sidecar_restore(
-                self.tr(
-                    "Cannot replace output. Previous output and any open QGIS layer were left unchanged:\n"
-                    "{0}\n{1}{2}"
-                ).format(final, e, extra)
+                ).format(final, last_exc)
             )
 
         # Success: discard old sidecars; remove original temp if we staged a copy.
@@ -5049,7 +5745,7 @@ class WindSuitability:
                 "[WindSuitability] Exclude raster '{}' uses NoData=0; valid zero and missing "
                 "coverage cannot be distinguished. Regenerate with NoData=255.".format(rp),
                 "WindSuitability",
-                Qgis.Critical,
+                Qgis.MessageLevel.Critical,
             )
             return False
         self._release_and_remove_path(out_path)
@@ -5110,7 +5806,7 @@ class WindSuitability:
             QgsMessageLog.logMessage(
                 "[WindSuitability] Exclude raster → prospect mask (NoData preserved as 255): {}".format(out_path),
                 "WindSuitability",
-                Qgis.Info,
+                Qgis.MessageLevel.Info,
             )
             return os.path.exists(out_path)
         except Exception:
@@ -5332,7 +6028,7 @@ class WindSuitability:
             QgsMessageLog.logMessage(
                 "[WindSuitability] AOI vs reference CRS check failed: {}".format(diagnosis.get("message")),
                 "WindSuitability",
-                Qgis.Warning,
+                Qgis.MessageLevel.Warning,
             )
             return False
         return False
@@ -5449,7 +6145,7 @@ class WindSuitability:
                 QgsMessageLog.logMessage(
                     "[WindSuitability] AOI does not overlap prospect raster extent.",
                     "WindSuitability",
-                    Qgis.Warning,
+                    Qgis.MessageLevel.Warning,
                 )
                 return False
         except Exception as _be_exc:
@@ -5462,7 +6158,7 @@ class WindSuitability:
             QgsMessageLog.logMessage(
                 "[WindSuitability] Failed to rasterize AOI mask on prospect grid.",
                 "WindSuitability",
-                Qgis.Warning,
+                Qgis.MessageLevel.Warning,
             )
             return False
         try:
@@ -5471,7 +6167,7 @@ class WindSuitability:
                 QgsMessageLog.logMessage(
                     "[WindSuitability] AOI mask has zero non-zero pixels on prospect grid.",
                     "WindSuitability",
-                    Qgis.Warning,
+                    Qgis.MessageLevel.Warning,
                 )
                 return False
         except Exception as _be_exc:
@@ -5502,7 +6198,7 @@ class WindSuitability:
                 QgsMessageLog.logMessage(
                     "[WindSuitability] Failed to write AOI-masked prospect raster back to original path.",
                     "WindSuitability",
-                    Qgis.Warning,
+                    Qgis.MessageLevel.Warning,
                 )
                 return False
         return os.path.exists(bp)
@@ -5617,7 +6313,7 @@ class WindSuitability:
                     "[WindSuitability] Rejected spatial master that does not belong to the current AOI: "
                     "{} (source={})".format(out.get("raster"), out.get("source")),
                     "WindSuitability",
-                    Qgis.Warning,
+                    Qgis.MessageLevel.Warning,
                 )
                 out["notes"].append("rejected_aoi_mismatch")
                 out["raster"] = None
@@ -5646,7 +6342,7 @@ class WindSuitability:
                 "[WindSuitability] Using legacy results/ alias for spatial outputs "
                 "(no session/manifest path). notes={}".format(out.get("notes")),
                 "WindSuitability",
-                Qgis.Info,
+                Qgis.MessageLevel.Info,
             )
         if out.get("rejected_stale_alias_polygons"):
             QgsMessageLog.logMessage(
@@ -5655,7 +6351,7 @@ class WindSuitability:
                     out.get("raster"), out.get("notes")
                 ),
                 "WindSuitability",
-                Qgis.Warning,
+                Qgis.MessageLevel.Warning,
             )
         return out
 
@@ -5750,7 +6446,7 @@ class WindSuitability:
             QgsMessageLog.logMessage(
                 "[WindSuitability] _create_constant_raster(non-zero) is deprecated; use AOI polygon mask.",
                 "WindSuitability",
-                Qgis.Warning,
+                Qgis.MessageLevel.Warning,
             )
             return False
         return self._create_zero_byte_raster_same_grid(reference_raster_path, output_raster_path, ref_info=ref_info)
@@ -5767,7 +6463,7 @@ class WindSuitability:
             if not layer.isValid():
                 return 0, 0, 0, 0
             provider = layer.dataProvider()
-            stats = provider.bandStatistics(1, QgsRasterBandStats.All, layer.extent(), 0)
+            stats = provider.bandStatistics(1, QgsRasterBandStats.Stats.All, layer.extent(), 0)
             min_val = stats.minimumValue
             max_val = stats.maximumValue
             width = layer.width()
@@ -5973,7 +6669,7 @@ class WindSuitability:
             QgsMessageLog.logMessage(
                 "[WindSuitability] Exclude mask has NoData=0 (ambiguous). Regenerate spatial masks.",
                 "WindSuitability",
-                Qgis.Critical,
+                Qgis.MessageLevel.Critical,
             )
             return False
         ds_a = ds_b = ds_c = ds_d = None
@@ -6180,7 +6876,7 @@ class WindSuitability:
                 ref_info['width'], ref_info['height'],
                 ref_info['extent'].xMinimum(), ref_info['extent'].xMaximum(),
                 ref_info['extent'].yMinimum(), ref_info['extent'].yMaximum()),
-            "WindSuitability", Qgis.Info)
+            "WindSuitability", Qgis.MessageLevel.Info)
 
         def _log_raster_debug(label, path_or_layer):
             try:
@@ -6191,7 +6887,7 @@ class WindSuitability:
                 else:
                     r = QgsRasterLayer(path_or_layer, "Log", "gdal")
                     if not r.isValid():
-                        QgsMessageLog.logMessage("[WindSuitability] {}: invalid".format(label), "WindSuitability", Qgis.Warning)
+                        QgsMessageLog.logMessage("[WindSuitability] {}: invalid".format(label), "WindSuitability", Qgis.MessageLevel.Warning)
                         return
                     w, h = r.width(), r.height()
                     ext = r.extent()
@@ -6199,14 +6895,14 @@ class WindSuitability:
                 QgsMessageLog.logMessage(
                     "[WindSuitability] {}: width={} height={} CRS={} extent=[{:.4f},{:.4f},{:.4f},{:.4f}]".format(
                         label, w, h, crs, ext.xMinimum(), ext.xMaximum(), ext.yMinimum(), ext.yMaximum()),
-                    "WindSuitability", Qgis.Info)
+                    "WindSuitability", Qgis.MessageLevel.Info)
             except Exception as e:
-                QgsMessageLog.logMessage("[WindSuitability] {}: log failed {}".format(label, e), "WindSuitability", Qgis.Warning)
+                QgsMessageLog.logMessage("[WindSuitability] {}: log failed {}".format(label, e), "WindSuitability", Qgis.MessageLevel.Warning)
 
         QgsMessageLog.logMessage(
             "[WindSuitability] Rasterization uses prospect raster as SINGLE source of truth: WIDTH={} HEIGHT={} EXTENT=prospect.extent() CRS={}".format(
                 ref_info['width'], ref_info['height'], ref_info['crs'].authid() if ref_info['crs'].isValid() else "?"),
-            "WindSuitability", Qgis.Info)
+            "WindSuitability", Qgis.MessageLevel.Info)
 
         # 2. User AOI for clipping vectors (never prospect/final pipeline polygon)
         user_aoi_layer = self.get_user_aoi_layer()
@@ -6236,7 +6932,7 @@ class WindSuitability:
                 key = os.path.abspath(p)
                 if key in seen_paths:
                     name = os.path.basename(p)
-                    QgsMessageLog.logMessage("Layer '{}' already added; ignored.".format(name), "WindSuitability", Qgis.Warning)
+                    QgsMessageLog.logMessage("Layer '{}' already added; ignored.".format(name), "WindSuitability", Qgis.MessageLevel.Warning)
                     try:
                         if hasattr(self, "iface") and self.iface:
                             self.iface.messageBar().pushWarning("Wind Site Select", "Layer '{}' already added.".format(name))
@@ -6280,7 +6976,7 @@ class WindSuitability:
                 exclude_mask_path, final_raster_path, polygon_path, prev_spatial_result
             ),
             "WindSuitability",
-            Qgis.Info,
+            Qgis.MessageLevel.Info,
         )
 
         prev_spatial_polygons = getattr(self, "spatial_filter_polygons_path", None)
@@ -6301,7 +6997,7 @@ class WindSuitability:
         QgsMessageLog.logMessage(
             "[WindSuitability] Spatial filter rasterization grid: res_x={} res_y={} width={} height={}".format(
                 ref_info['res_x'], ref_info['res_y'], ref_info['width'], ref_info['height']),
-            "WindSuitability", Qgis.Info)
+            "WindSuitability", Qgis.MessageLevel.Info)
 
         # AOI polygon as binary mask on prospect grid (1 = inside AOI, 0 = outside). No bounding-box rectangle.
         aoi_mask_path = self._normalize_path(os.path.join(staging_dir, "spatial_aoi_binary_mask_{}.tif".format(uid)))
@@ -6315,7 +7011,7 @@ class WindSuitability:
         QgsMessageLog.logMessage(
             "[WindSuitability] AOI polygon mask (strict, not rectangular extent): {}".format(aoi_mask_path),
             "WindSuitability",
-            Qgis.Info,
+            Qgis.MessageLevel.Info,
         )
 
         # 3. Build exclude masks on prospect grid (Byte 1=excluded). Raster inputs: warp once to A (no polygonize).
@@ -6338,13 +7034,13 @@ class WindSuitability:
                         QgsMessageLog.logMessage(
                             "[WindSuitability] Exclude layer '{}': raster direct (buffer={})".format(layer_name, buf),
                             "WindSuitability",
-                            Qgis.Info,
+                            Qgis.MessageLevel.Info,
                         )
                     else:
                         QgsMessageLog.logMessage(
                             "[WindSuitability] Exclude raster '{}' direct warp failed; skipped.".format(layer_name),
                             "WindSuitability",
-                            Qgis.Warning,
+                            Qgis.MessageLevel.Warning,
                         )
                 except Exception as e:
                     QMessageBox.warning(self.dlg, "Spatial Filters", "Exclude raster '{}': {}.".format(layer_name, e))
@@ -6355,7 +7051,7 @@ class WindSuitability:
                 QgsMessageLog.logMessage(
                     "[WindSuitability] Exclude raster '{}' has buffer>0: using vector pipeline (buffer→polygonize→raster).".format(layer_name),
                     "WindSuitability",
-                    Qgis.Info,
+                    Qgis.MessageLevel.Info,
                 )
 
             prepared_path = self.prepare_excluded_layer_for_difference(row_info, user_aoi_layer, add_to_project=False)
@@ -6364,7 +7060,7 @@ class WindSuitability:
             # Fix geometries and clip strictly to user AOI before rasterization
             to_rasterize = self._fix_and_clip_vector_to_aoi(prepared_path, user_aoi_layer, "exclude_{}".format(idx))
             if not to_rasterize:
-                QgsMessageLog.logMessage("[WindSuitability] Exclude layer '{}': fix/clip failed or empty; skipped.".format(layer_name), "WindSuitability", Qgis.Warning)
+                QgsMessageLog.logMessage("[WindSuitability] Exclude layer '{}': fix/clip failed or empty; skipped.".format(layer_name), "WindSuitability", Qgis.MessageLevel.Warning)
                 continue
             # Convert MultiPolygon to single parts so every part is rasterized
             to_rasterize_single = self._multipart_to_single_parts(to_rasterize, "exclude_{}".format(idx))
@@ -6373,8 +7069,8 @@ class WindSuitability:
             # Reproject to prospect CRS so coordinates match raster extent
             to_rasterize = self._reproject_vector_to_crs(to_rasterize, ref_info['crs'], "exclude_reproj_{}".format(idx)) or to_rasterize
             vl = QgsVectorLayer(to_rasterize, layer_name, "ogr")
-            if not vl.isValid() or vl.featureCount() == 0 or vl.geometryType() != QgsWkbTypes.PolygonGeometry:
-                if vl.geometryType() != QgsWkbTypes.PolygonGeometry and vl.isValid():
+            if not vl.isValid() or vl.featureCount() == 0 or vl.geometryType() != QgsWkbTypes.GeometryType.PolygonGeometry:
+                if vl.geometryType() != QgsWkbTypes.GeometryType.PolygonGeometry and vl.isValid():
                     try:
                         if hasattr(self, "iface") and self.iface:
                             self.iface.messageBar().pushWarning("Wind Site Select", "Layer '{}' must be polygon.".format(layer_name))
@@ -6382,7 +7078,7 @@ class WindSuitability:
                         _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L6378")
                 continue
             if not self._vector_extent_intersects_raster_extent(vl, ref_info['extent'], ref_info['crs']):
-                QgsMessageLog.logMessage("[WindSuitability] Exclude layer '{}' does not intersect prospect extent; skipped.".format(layer_name), "WindSuitability", Qgis.Warning)
+                QgsMessageLog.logMessage("[WindSuitability] Exclude layer '{}' does not intersect prospect extent; skipped.".format(layer_name), "WindSuitability", Qgis.MessageLevel.Warning)
                 try:
                     if hasattr(self, "iface") and self.iface:
                         self.iface.messageBar().pushWarning("Wind Site Select", "Layer '{}' does not intersect prospect area; skipped.".format(layer_name))
@@ -6392,7 +7088,7 @@ class WindSuitability:
             n_polygons = vl.featureCount()
             QgsMessageLog.logMessage(
                 "[WindSuitability] Exclude layer '{}': polygons={}, buffer={}".format(layer_name, n_polygons, _row_buffer(row_info)),
-                "WindSuitability", Qgis.Info)
+                "WindSuitability", Qgis.MessageLevel.Info)
             safe_name = "".join(c if (c.isalnum() or c in ("_", "-")) else "_" for c in layer_name)
             out_raster = self._normalize_path(os.path.join(temp_dir, "spatial_exclude_{}_{}_{}.tif".format(safe_name, uid, idx)))
             try:
@@ -6404,7 +7100,7 @@ class WindSuitability:
 
         for ei, ep in enumerate(exclude_raster_paths):
             _, _, enz, _ = self._log_mask_stats("ExcludeRaster", ep)
-            QgsMessageLog.logMessage("[WindSuitability] Exclude raster {} pixels: {}".format(ei + 1, enz), "WindSuitability", Qgis.Info)
+            QgsMessageLog.logMessage("[WindSuitability] Exclude raster {} pixels: {}".format(ei + 1, enz), "WindSuitability", Qgis.MessageLevel.Info)
 
         ok, err = self._union_raster_masks(exclude_raster_paths, prospect_path, exclude_mask_path, ref_info=ref_info)
         if not ok:
@@ -6429,15 +7125,15 @@ class WindSuitability:
         ex_min, ex_max, ex_nonzero, ex_total = self._log_mask_stats("ExcludeMask", exclude_mask_path)
         QgsMessageLog.logMessage(
             "[WindSuitability] Exclude mask pixel count: non_zero={} total={}".format(ex_nonzero, ex_total),
-            "WindSuitability", Qgis.Info)
+            "WindSuitability", Qgis.MessageLevel.Info)
         if ex_total > 0 and ex_nonzero < ex_total * 0.001:
             QgsMessageLog.logMessage(
                 "[WindSuitability] Exclude mask appears nearly empty. Verify CRS alignment and AOI clipping.",
-                "WindSuitability", Qgis.Warning)
+                "WindSuitability", Qgis.MessageLevel.Warning)
         if ex_total > 0 and ex_nonzero >= ex_total * 0.99:
             warn_msg = "Exclude mask has {:.1f}% non-zero pixels (min={}, max={}). Excluded layers may cover the entire prospect.".format(
                 100.0 * ex_nonzero / ex_total, ex_min, ex_max)
-            QgsMessageLog.logMessage("[WindSuitability] " + warn_msg, "WindSuitability", Qgis.Warning)
+            QgsMessageLog.logMessage("[WindSuitability] " + warn_msg, "WindSuitability", Qgis.MessageLevel.Warning)
             try:
                 if hasattr(self, "iface") and self.iface:
                     self.iface.messageBar().pushWarning("Wind Site Select", "Exclude mask covers (nearly) entire area. Check exclude layer extents and prospect alignment.")
@@ -6456,7 +7152,7 @@ class WindSuitability:
             # Fix geometries and clip strictly to user AOI before rasterization
             to_rasterize = self._fix_and_clip_vector_to_aoi(prepared_path, user_aoi_layer, "include_{}".format(idx))
             if not to_rasterize:
-                QgsMessageLog.logMessage("[WindSuitability] Include layer '{}': fix/clip failed or empty; skipped.".format(layer_name), "WindSuitability", Qgis.Warning)
+                QgsMessageLog.logMessage("[WindSuitability] Include layer '{}': fix/clip failed or empty; skipped.".format(layer_name), "WindSuitability", Qgis.MessageLevel.Warning)
                 continue
             # Convert MultiPolygon to single parts so every part is rasterized (GDAL can miss multipart otherwise)
             to_rasterize_single = self._multipart_to_single_parts(to_rasterize, "include_{}".format(idx))
@@ -6465,20 +7161,20 @@ class WindSuitability:
             # Reproject to prospect CRS so coordinates match raster extent (avoid 0 pixels from CRS mismatch)
             to_rasterize = self._reproject_vector_to_crs(to_rasterize, ref_info['crs'], "include_reproj_{}".format(idx)) or to_rasterize
             vl = QgsVectorLayer(to_rasterize, layer_name, "ogr")
-            if not vl.isValid() or vl.featureCount() == 0 or vl.geometryType() != QgsWkbTypes.PolygonGeometry:
+            if not vl.isValid() or vl.featureCount() == 0 or vl.geometryType() != QgsWkbTypes.GeometryType.PolygonGeometry:
                 QgsMessageLog.logMessage(
                     "[WindSuitability] Include layer '{}': invalid or no polygon features (count={}), skipped.".format(
-                        layer_name, vl.featureCount() if vl.isValid() else 0), "WindSuitability", Qgis.Warning)
+                        layer_name, vl.featureCount() if vl.isValid() else 0), "WindSuitability", Qgis.MessageLevel.Warning)
                 continue
             intersects = self._vector_extent_intersects_raster_extent(vl, ref_info['extent'], ref_info['crs'])
             n_polygons = vl.featureCount()
             QgsMessageLog.logMessage(
                 "[WindSuitability] Include layer '{}': polygons={}, intersects Prospect Area={}".format(
-                    layer_name, n_polygons, intersects), "WindSuitability", Qgis.Info)
+                    layer_name, n_polygons, intersects), "WindSuitability", Qgis.MessageLevel.Info)
             if not intersects:
                 QgsMessageLog.logMessage(
                     "[WindSuitability] Include layer '{}' does not intersect Prospect Area. Skipped.".format(layer_name),
-                    "WindSuitability", Qgis.Warning)
+                    "WindSuitability", Qgis.MessageLevel.Warning)
                 continue
             safe_name = "".join(c if (c.isalnum() or c in ("_", "-")) else "_" for c in layer_name)
             out_raster = self._normalize_path(os.path.join(temp_dir, "spatial_include_{}_{}_{}.tif".format(safe_name, uid, idx)))
@@ -6488,10 +7184,10 @@ class WindSuitability:
                     _min, _max, _nonzero, _total = self._log_mask_stats(layer_name, out_raster)
                     QgsMessageLog.logMessage(
                         "[WindSuitability] Include raster pixels: non_zero={}".format(_nonzero),
-                        "WindSuitability", Qgis.Info)
+                        "WindSuitability", Qgis.MessageLevel.Info)
                     QgsMessageLog.logMessage(
                         "[WindSuitability] Include layer '{}' after rasterization: non_zero_pixels={}, total={}".format(
-                            layer_name, _nonzero, _total), "WindSuitability", Qgis.Info)
+                            layer_name, _nonzero, _total), "WindSuitability", Qgis.MessageLevel.Info)
             except Exception as e:
                 QMessageBox.warning(self.dlg, "Spatial Filters", "Rasterize include layer '{}' failed: {}.".format(layer_name, e))
                 return
@@ -6500,7 +7196,7 @@ class WindSuitability:
         if not include_rows:
             QgsMessageLog.logMessage(
                 "[WindSuitability] No Include layers → include mask = AOI polygon (binary), not full extent",
-                "WindSuitability", Qgis.Info)
+                "WindSuitability", Qgis.MessageLevel.Info)
             try:
                 shutil.copy2(aoi_mask_path, include_mask_path)
             except Exception as e:
@@ -6509,7 +7205,7 @@ class WindSuitability:
             c_min, c_max, c_nonzero, c_total = self._log_mask_stats("IncludeMask", include_mask_path)
             QgsMessageLog.logMessage(
                 "[WindSuitability] Include mask pixel count: non_zero = {}".format(c_nonzero),
-                "WindSuitability", Qgis.Info)
+                "WindSuitability", Qgis.MessageLevel.Info)
         else:
             # Case B: Include layers provided but none produced valid raster – stop
             if not include_raster_paths:
@@ -6520,7 +7216,7 @@ class WindSuitability:
                 QgsMessageLog.logMessage(
                     "[WindSuitability] Include layers provided but rasterization produced no valid pixels. Stopping. "
                     "Multipart-to-single-parts and strict rasterization are used; check CRS and resolution.",
-                    "WindSuitability", Qgis.Warning)
+                    "WindSuitability", Qgis.MessageLevel.Warning)
                 return
             ok_inc, err_inc = self._union_raster_masks(include_raster_paths, prospect_path, include_mask_path, ref_info=ref_info)
             if not ok_inc:
@@ -6544,7 +7240,7 @@ class WindSuitability:
             c_min, c_max, c_nonzero, c_total = self._log_mask_stats("IncludeMask", include_mask_path)
             QgsMessageLog.logMessage(
                 "[WindSuitability] Include mask pixel count: non_zero = {}".format(c_nonzero),
-                "WindSuitability", Qgis.Info)
+                "WindSuitability", Qgis.MessageLevel.Info)
             if c_max <= 0 or c_nonzero == 0:
                 QMessageBox.warning(
                     self.dlg, "Spatial Filters",
@@ -6553,7 +7249,7 @@ class WindSuitability:
                 QgsMessageLog.logMessage(
                     "[WindSuitability] Include mask has no valid pixels (max={}, non_zero={}). Stopping. "
                     "Include polygons may be smaller than raster resolution; strict rasterization is used.".format(
-                        c_max, c_nonzero), "WindSuitability", Qgis.Warning)
+                        c_max, c_nonzero), "WindSuitability", Qgis.MessageLevel.Warning)
                 return
 
         # Debug check: include mask must have EXACTLY same dimensions as prospect raster
@@ -6581,17 +7277,17 @@ class WindSuitability:
         c_min, c_max, c_nonzero, c_total = self._log_mask_stats("Include", include_mask_path)
         QgsMessageLog.logMessage(
             "[WindSuitability] Prospect raster stats: min={} max={} non_zero={} total={}".format(p_min, p_max, p_nonzero, p_total),
-            "WindSuitability", Qgis.Info)
+            "WindSuitability", Qgis.MessageLevel.Info)
         QgsMessageLog.logMessage(
             "[WindSuitability] Exclude mask stats: min={} max={} non_zero={} total={}".format(b_min, b_max, b_nonzero, b_total),
-            "WindSuitability", Qgis.Info)
+            "WindSuitability", Qgis.MessageLevel.Info)
         QgsMessageLog.logMessage(
             "[WindSuitability] Include mask stats: min={} max={} non_zero={} total={}".format(c_min, c_max, c_nonzero, c_total),
-            "WindSuitability", Qgis.Info)
+            "WindSuitability", Qgis.MessageLevel.Info)
         QgsMessageLog.logMessage(
             "[WindSuitability] Visual debugging – open in QGIS: Exclude_Mask={} Include_Mask={} Result={}".format(
                 exclude_mask_path, include_mask_path, final_raster_path),
-            "WindSuitability", Qgis.Info)
+            "WindSuitability", Qgis.MessageLevel.Info)
 
         _log_raster_debug("A (prospect)", prospect_raster_layer)
         _log_raster_debug("B (exclude mask)", exclude_mask_path)
@@ -6757,7 +7453,7 @@ class WindSuitability:
                         QgsMessageLog.logMessage(
                             "[WindSuitability] Spatial GDAL fallback normalize failed: {}".format(err_n),
                             "WindSuitability",
-                            Qgis.Warning,
+                            Qgis.MessageLevel.Warning,
                         )
             except Exception as _be_exc:
                 _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L6759")
@@ -6858,7 +7554,7 @@ class WindSuitability:
             QgsMessageLog.logMessage(
                 "[WindSuitability] AOI vector clip after polygonize failed (using raster polygons): {}".format(e),
                 "WindSuitability",
-                Qgis.Warning,
+                Qgis.MessageLevel.Warning,
             )
 
         # Pre-publish validation of staged products (previous published results still intact).
@@ -6913,7 +7609,7 @@ class WindSuitability:
             return
         result_layer.setSubsetString('"VALUE" = 1')
         fc = result_layer.featureCount()
-        self.apply_polygon_symbology_no_outline(result_layer, opacity=0.7)
+        self.apply_suitable_area_hatch_symbology(result_layer)
         self.mark_layer_as_final_output(result_layer)
 
         # 8. Add published layers only (after successful publication).
@@ -6948,6 +7644,8 @@ class WindSuitability:
                 self.apply_binary_symbology(sf_layer, QColor(0, 160, 0), self.tr("Suitable"))
                 self.mark_layer_as_final_output(sf_layer)
                 QgsProject.instance().addMapLayer(sf_layer, True)
+                # Keep the raster available for analysis, but leave the hatch polygons as the map view.
+                self._set_map_layer_visible(sf_layer, False)
                 self._refresh_map_after_raster_layer_added(sf_layer)
         except Exception as _be_exc:
             _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L6949")
@@ -6981,7 +7679,7 @@ class WindSuitability:
             QgsMessageLog.logMessage(
                 "[ERROR] Spatial filter attempted to mutate core raster references. Snapshot restored.",
                 "WindSuitability",
-                Qgis.Critical,
+                Qgis.MessageLevel.Critical,
             )
         self._log_core_raster_state("AFTER spatial filter")
 
@@ -7079,7 +7777,7 @@ class WindSuitability:
         # Search existing layers for a polygon prospect layer
         for layer in QgsProject.instance().mapLayers().values():
             if isinstance(layer, QgsVectorLayer) and layer.isValid():
-                if layer.geometryType() == QgsWkbTypes.PolygonGeometry:
+                if layer.geometryType() == QgsWkbTypes.GeometryType.PolygonGeometry:
                     name_lower = layer.name().lower()
                     if "prospect" in name_lower and "polygon" in name_lower:
                         prospect_layer = layer
@@ -7113,7 +7811,7 @@ class WindSuitability:
         for path in candidate_paths:
             if path.lower().endswith(('.gpkg', '.shp', '.geojson', '.fgb')):
                 layer = QgsVectorLayer(path, "Prospect Area", "ogr")
-                if layer.isValid() and layer.geometryType() == QgsWkbTypes.PolygonGeometry:
+                if layer.isValid() and layer.geometryType() == QgsWkbTypes.GeometryType.PolygonGeometry:
                     QgsProject.instance().addMapLayer(layer)
                     return layer
 
@@ -7200,7 +7898,7 @@ class WindSuitability:
                 QgsMessageLog.logMessage(
                     "[DEBUG] GDAL fallback translate created once for source: {} -> {}".format(path_abs, temp_tif),
                     "WindSuitability",
-                    Qgis.Info,
+                    Qgis.MessageLevel.Info,
                 )
                 return temp_tif
         except Exception as _be_exc:
@@ -7589,7 +8287,7 @@ class WindSuitability:
 
         # STEP 2: Check geometry type - need polygon or buffer
         geometry_type = clipped_layer.geometryType()
-        if geometry_type != QgsWkbTypes.PolygonGeometry and buffer_distance <= 0:
+        if geometry_type != QgsWkbTypes.GeometryType.PolygonGeometry and buffer_distance <= 0:
             QMessageBox.warning(
                 self.dlg,
                 "Buffer Required",
@@ -7614,8 +8312,15 @@ class WindSuitability:
             needs_utm_reprojection = False
             
             if layer_crs.isGeographic():
-                # Reproject to single analysis CRS (3035) for buffering; avoid mid-workflow CRS change
-                utm_crs = QgsCoordinateReferenceSystem(PROJECT_CRS_METRIC)
+                # Buffer in the confirmed metric analysis CRS, not a fixed Europe CRS.
+                utm_crs = self._metric_analysis_crs()
+                if utm_crs is None or not utm_crs.isValid():
+                    QMessageBox.warning(
+                        self.dlg,
+                        "Analysis CRS",
+                        "Define an Area of Interest and confirm a metric analysis CRS before buffering.",
+                    )
+                    return None
                 reprojected_path = os.path.join(tempfile.gettempdir(), f"excluded_reproj_for_buffer_{uuid.uuid4().hex[:8]}.gpkg")
                 print(f"  [PERF] Layer CRS is geographic ({layer_crs.authid()}), reprojecting to UTM for buffering...")
                 QApplication.processEvents()
@@ -7712,7 +8417,7 @@ class WindSuitability:
                     print(f"  [PERF] Post-buffer feature count: {post_buffer_count} (dissolved to single geometry)")
                     QApplication.processEvents()
                     
-                    # Stay in single analysis CRS (3035); do not reproject back to original.
+                    # Stay in the confirmed analysis CRS; do not reproject back to original.
                     # STEP 5 below will reproject to reference_crs once, avoiding extra resampling.
             except Exception as e:
                 QMessageBox.warning(self.dlg, "Buffer Error",
@@ -8087,13 +8792,13 @@ class WindSuitability:
         # Check geometry type (must be Point, Line, or Polygon)
         geometry_type = layer.geometryType()
         geometry_type_str = "Unknown"
-        if geometry_type == QgsWkbTypes.PointGeometry:
+        if geometry_type == QgsWkbTypes.GeometryType.PointGeometry:
             geometry_type_str = "Point"
-        elif geometry_type == QgsWkbTypes.LineGeometry:
+        elif geometry_type == QgsWkbTypes.GeometryType.LineGeometry:
             geometry_type_str = "Line"
-        elif geometry_type == QgsWkbTypes.PolygonGeometry:
+        elif geometry_type == QgsWkbTypes.GeometryType.PolygonGeometry:
             geometry_type_str = "Polygon"
-        elif geometry_type == QgsWkbTypes.NullGeometry:
+        elif geometry_type == QgsWkbTypes.GeometryType.NullGeometry:
             raise RuntimeError(
                 f"Vector layer validation failed: Layer '{layer.name()}' has Null geometry type.\n"
                 f"Cannot rasterize layers without geometry."
@@ -8495,15 +9200,19 @@ class WindSuitability:
         if not ref_raster or ref_raster.width() <= 0 or ref_raster.height() <= 0:
             return None, "Reference raster missing or invalid. Run Spatial Filter first (or generate MCA grid) to create a reference grid for criterion rasterization."
         
-        analysis_crs = QgsCoordinateReferenceSystem(PROJECT_CRS_METRIC)
-        if not analysis_crs.isValid():
-            return None, f"Invalid analysis CRS: {PROJECT_CRS_METRIC}"
+        analysis_crs = self._metric_analysis_crs()
+        output_crs = ref_raster.crs()
+        if analysis_crs is None or not analysis_crs.isValid():
+            ok, _msg = validate_metric_analysis_crs(output_crs)
+            if ok:
+                analysis_crs = output_crs
+            else:
+                return None, "No confirmed metric analysis CRS. Define an Area of Interest first."
 
         # Extract IMMUTABLE parameters from reference raster (SINGLE SOURCE OF TRUTH)
         raster_extent = ref_raster.extent()
         raster_width = ref_raster.width()
         raster_height = ref_raster.height()
-        output_crs = ref_raster.crs()
         ref_pixel_x = ref_raster.rasterUnitsPerPixelX()
         ref_pixel_y = ref_raster.rasterUnitsPerPixelY()
         if not output_crs.isValid():
@@ -8526,13 +9235,13 @@ class WindSuitability:
         print(f"    Layer name: {vector_layer.name()}")
         geometry_type = vector_layer.geometryType()
         geometry_type_str = "Unknown"
-        if geometry_type == QgsWkbTypes.PointGeometry:
+        if geometry_type == QgsWkbTypes.GeometryType.PointGeometry:
             geometry_type_str = "Point"
-        elif geometry_type == QgsWkbTypes.LineGeometry:
+        elif geometry_type == QgsWkbTypes.GeometryType.LineGeometry:
             geometry_type_str = "Line"
-        elif geometry_type == QgsWkbTypes.PolygonGeometry:
+        elif geometry_type == QgsWkbTypes.GeometryType.PolygonGeometry:
             geometry_type_str = "Polygon"
-        elif geometry_type == QgsWkbTypes.NullGeometry:
+        elif geometry_type == QgsWkbTypes.GeometryType.NullGeometry:
             geometry_type_str = "Null"
         print(f"    Geometry type: {geometry_type_str}")
         print(f"    Layer isValid(): {vector_layer.isValid()}")
@@ -8757,7 +9466,7 @@ class WindSuitability:
         nodata_value = provider.sourceNoDataValue(1)
         
         # Compute min/max of band 1 using band statistics
-        stats = provider.bandStatistics(1, QgsRasterBandStats.All, output_raster.extent(), 0)
+        stats = provider.bandStatistics(1, QgsRasterBandStats.Stats.All, output_raster.extent(), 0)
         raster_min = stats.minimumValue
         raster_max = stats.maximumValue
         
@@ -8816,7 +9525,7 @@ class WindSuitability:
         print(f"    Output: {output_path}")
         print(f"    Dimensions: {actual_width}x{actual_height} pixels")
         print(f"    CRS: {actual_crs}")
-        QgsMessageLog.logMessage("[WindSuitability] Raster aligned to master grid.", "WindSuitability", Qgis.Info)
+        QgsMessageLog.logMessage("[WindSuitability] Raster aligned to master grid.", "WindSuitability", Qgis.MessageLevel.Info)
         return final_raster, None
 
     # -------------------------------------------------------------------------
@@ -8843,9 +9552,9 @@ class WindSuitability:
             return False, "Binary raster path missing or file not found"
         if not reference_raster or not reference_raster.isValid():
             return False, "Reference raster is required for proximity so AOI grid alignment is guaranteed."
-        analysis_crs = QgsCoordinateReferenceSystem(PROJECT_CRS_METRIC)
-        if not analysis_crs.isValid():
-            return False, f"Invalid analysis CRS: {PROJECT_CRS_METRIC}"
+        analysis_crs = self._metric_analysis_crs()
+        if analysis_crs is None or not analysis_crs.isValid():
+            return False, "No confirmed metric analysis CRS. Define an Area of Interest first."
         reference_raster_path = self._normalize_path(reference_raster.source())
         if not reference_raster_path or not os.path.exists(reference_raster_path):
             return False, "Reference raster path missing or invalid on disk."
@@ -9086,7 +9795,7 @@ class WindSuitability:
             )
             if rmin is None or rmax is None:
                 provider = layer.dataProvider()
-                stats = provider.bandStatistics(1, QgsRasterBandStats.All, layer.extent(), 0)
+                stats = provider.bandStatistics(1, QgsRasterBandStats.Stats.All, layer.extent(), 0)
                 rmin = float(stats.minimumValue)
                 rmax = float(stats.maximumValue)
                 print(
@@ -9187,7 +9896,7 @@ class WindSuitability:
         try:
             shader = QgsRasterShader()
             ramp = QgsColorRampShader()
-            ramp.setColorRampType(QgsColorRampShader.Interpolated)
+            ramp.setColorRampType(QgsColorRampShader.Type.Interpolated)
             ramp.setMinimumValue(0.0)
             ramp.setMaximumValue(1.0)
             ramp.setColorRampItemList([
@@ -9208,7 +9917,7 @@ class WindSuitability:
     def _clip_dem_to_study_area(self, dem_path, mask_layer, output_path):
         """
         Clip DEM to the user-defined study area polygon using gdal:cliprasterbymasklayer.
-        Mask is reprojected to DEM CRS (EPSG:3035) so extent and values align.
+        Mask is reprojected to the DEM CRS so extent and values align.
         Returns (True, None) on success, (False, error_message) on failure.
         """
         if not dem_path or not os.path.exists(dem_path):
@@ -9259,7 +9968,7 @@ class WindSuitability:
                 QgsMessageLog.logMessage(
                     "[TRACE] DEM aligned to master grid after clip/reproject",
                     "WindSuitability",
-                    Qgis.Info,
+                    Qgis.MessageLevel.Info,
                 )
                 return True, None
             return False, "Clip by mask did not produce output"
@@ -9274,8 +9983,8 @@ class WindSuitability:
 
     def _ensure_dem_projected_for_slope(self, dem_path, output_path):
         """
-        Ensure DEM is in EPSG:3035 (same as other plugin layers) before slope calculation.
-        Reprojects to PROJECT_CRS_METRIC (EPSG:3035) if DEM is in any other CRS (geographic or other projected).
+        Ensure DEM is in the confirmed metric analysis CRS before slope calculation.
+        Reprojects when the DEM uses any other CRS (geographic or another projection).
         Returns (path_to_use, was_reprojected, target_crs_or_none) for logging.
         """
         if not dem_path or not os.path.exists(dem_path):
@@ -9285,9 +9994,10 @@ class WindSuitability:
             return dem_path, False, None
         dem_crs = dem_layer.crs()
         print(f"  [Slope] DEM CRS: {dem_crs.authid()} - {dem_crs.description()}")
-        target_crs = QgsCoordinateReferenceSystem(PROJECT_CRS_METRIC)
-        if not target_crs.isValid():
-            target_crs = QgsCoordinateReferenceSystem("EPSG:3035")
+        target_crs = self._metric_analysis_crs()
+        if target_crs is None or not target_crs.isValid():
+            print("  [Slope] No confirmed metric analysis CRS; DEM was not reprojected.")
+            return dem_path, False, None
         if dem_crs.authid() == target_crs.authid():
             print(f"  [Slope] DEM already in {target_crs.authid()}; no reprojection applied.")
             return dem_path, False, None
@@ -9317,7 +10027,7 @@ class WindSuitability:
                 QgsMessageLog.logMessage(
                     "[TRACE] DEM aligned to master grid after clip/reproject",
                     "WindSuitability",
-                    Qgis.Info,
+                    Qgis.MessageLevel.Info,
                 )
                 print(f"  [Slope] DEM reprojected to {target_crs.authid()}; slope will be computed in meters.")
                 return output_path, True, target_crs
@@ -9412,7 +10122,7 @@ class WindSuitability:
         try:
             shader = QgsRasterShader()
             ramp = QgsColorRampShader()
-            ramp.setColorRampType(QgsColorRampShader.Interpolated)
+            ramp.setColorRampType(QgsColorRampShader.Type.Interpolated)
             ramp.setMinimumValue(0.0)
             ramp.setMaximumValue(1.0)
             ramp.setColorRampItemList([
@@ -9477,17 +10187,12 @@ class WindSuitability:
                 y_center = (base_extent.yMinimum() + base_extent.yMaximum()) / 2.0
                 
                 # If coordinates are in typical UTM range (e.g., 300000-900000 for zone 32)
-                if 100000 < abs(x_center) < 1000000 and 5000000 < abs(y_center) < 10000000:
-                    # Likely already projected (e.g. UTM); use same analysis CRS for consistency
-                    print(f"  Coordinates suggest projected CRS. Using {PROJECT_CRS_METRIC} as fallback.")
-                    reference_crs = QgsCoordinateReferenceSystem(PROJECT_CRS_METRIC)
+                active = self._metric_analysis_crs()
+                if active is not None and active.isValid():
+                    print(f"  Using confirmed analysis CRS {active.authid()} as fallback.")
+                    reference_crs = active
                 else:
-                    # Likely geographic - use metric CRS for analysis (not degrees)
-                    print(f"  Coordinates suggest geographic CRS. Using {PROJECT_CRS_METRIC} as fallback.")
-                    reference_crs = QgsCoordinateReferenceSystem(PROJECT_CRS_METRIC)
-            else:
-                print(f"  Base layer has empty extent. Using {PROJECT_CRS_METRIC} as fallback.")
-                reference_crs = QgsCoordinateReferenceSystem(PROJECT_CRS_METRIC)
+                    print("  No confirmed analysis CRS is available for this fallback.")
         
         print(f"  Reference CRS for difference operation: {reference_crs.authid()}")
         print(f"  Base layer CRS: {base_layer.crs().authid()}")
@@ -9795,16 +10500,18 @@ class WindSuitability:
         # CRITICAL: Get reference CRS from prospect layer
         reference_crs = prospect_layer.crs()
         if not reference_crs.isValid():
-            reference_crs = QgsCoordinateReferenceSystem(PROJECT_CRS_METRIC)
+            reference_crs = self._metric_analysis_crs()
         
         # CRITICAL: If result is in geographic CRS (e.g. EPSG:4326), reproject to metric for proper rasterization
         # Geographic CRS cannot use meter-based pixel sizes - must use projected CRS
         result_crs = result_layer.crs()
         if is_geographic_crs(result_crs):
+            metric_crs = self._metric_analysis_crs()
             print(f"  Difference result is in geographic CRS ({result_crs.authid()})")
-            print(f"  Reprojecting to single analysis CRS ({PROJECT_CRS_METRIC}) for rasterization...")
-            
-            metric_crs = QgsCoordinateReferenceSystem(PROJECT_CRS_METRIC)
+            print(f"  Reprojecting to confirmed analysis CRS ({metric_crs.authid() if metric_crs else 'unset'})...")
+            if metric_crs is None or not metric_crs.isValid():
+                QMessageBox.warning(self.dlg, "Analysis CRS", "Define an Area of Interest and confirm a metric CRS first.")
+                return
             metric_reprojected_path = os.path.join(tempfile.gettempdir(), f"prospect_minus_metric_{uuid.uuid4().hex[:8]}.gpkg")
             try:
                 result_metric_reproj = processing.run("native:reprojectlayer", {
@@ -9817,9 +10524,9 @@ class WindSuitability:
                     result_layer = QgsVectorLayer(metric_reprojected_path, layer_name, "ogr")
                     if not result_layer.isValid():
                         QMessageBox.warning(self.dlg, "Reprojection Error", 
-                                          f"Failed to reproject difference result to {PROJECT_CRS_METRIC}.")
+                                          f"Failed to reproject difference result to {metric_crs.authid()}.")
                         return
-                    print(f"  ✓ Successfully reprojected to {PROJECT_CRS_METRIC}")
+                    print(f"  ✓ Successfully reprojected to {metric_crs.authid()}")
                     difference_path = metric_reprojected_path
                     reference_crs = metric_crs  # Keep single analysis CRS
                 else:
@@ -9977,15 +10684,17 @@ class WindSuitability:
             # CRITICAL: Get reference CRS from prospect layer
             reference_crs = prospect_layer.crs()
             if not reference_crs.isValid():
-                reference_crs = QgsCoordinateReferenceSystem(PROJECT_CRS_METRIC)
+                reference_crs = self._metric_analysis_crs()
             
             # CRITICAL: If result is in geographic CRS, reproject to metric for proper rasterization
             result_crs = result_layer.crs()
             if is_geographic_crs(result_crs):
+                metric_crs = self._metric_analysis_crs()
                 print(f"  All exclusions result is in geographic CRS ({result_crs.authid()})")
-                print(f"  Reprojecting to single analysis CRS ({PROJECT_CRS_METRIC})...")
-                
-                metric_crs = QgsCoordinateReferenceSystem(PROJECT_CRS_METRIC)
+                print(f"  Reprojecting to confirmed analysis CRS ({metric_crs.authid() if metric_crs else 'unset'})...")
+                if metric_crs is None or not metric_crs.isValid():
+                    QMessageBox.warning(self.dlg, "Analysis CRS", "Define an Area of Interest and confirm a metric CRS first.")
+                    return
                 metric_reprojected_path = os.path.join(tempfile.gettempdir(), f"prospect_minus_all_metric_{uuid.uuid4().hex[:8]}.gpkg")
                 try:
                     result_metric_reproj = processing.run("native:reprojectlayer", {
@@ -9998,14 +10707,14 @@ class WindSuitability:
                         result_layer = QgsVectorLayer(metric_reprojected_path, layer_name, "ogr")
                         if not result_layer.isValid():
                             QMessageBox.warning(self.dlg, "Reprojection Error", 
-                                              f"Failed to reproject all exclusions result to {PROJECT_CRS_METRIC}.")
+                                              f"Failed to reproject all exclusions result to {metric_crs.authid()}.")
                             return
-                        print(f"  ✓ Successfully reprojected to {PROJECT_CRS_METRIC}")
+                        print(f"  ✓ Successfully reprojected to {metric_crs.authid()}")
                         current_path = metric_reprojected_path
                         reference_crs = metric_crs  # Keep single analysis CRS
                     else:
                         QMessageBox.warning(self.dlg, "Reprojection Error", 
-                                          f"Failed to reproject all exclusions result to {PROJECT_CRS_METRIC}.")
+                                          f"Failed to reproject all exclusions result to the confirmed analysis CRS.")
                         return
                 except Exception as e:
                     QMessageBox.warning(self.dlg, "Reprojection Error", 
@@ -10084,7 +10793,7 @@ class WindSuitability:
             if hasattr(Qt, 'AlignmentFlag'):
                 layout.setAlignment(Qt.AlignmentFlag.AlignTop)
             else:
-                layout.setAlignment(Qt.AlignTop)
+                layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         except (AttributeError, TypeError):
             layout.setAlignment(0x0020)  # AlignTop = 0x0020
 
@@ -10206,11 +10915,7 @@ class WindSuitability:
         
         # Open the filter dialog
         dialog = AttributeFilterDialog(layer, self.dlg)
-        # Use exec() for PyQt6, exec_() for PyQt5
-        if hasattr(dialog, 'exec'):
-            result = dialog.exec()
-        else:
-            result = dialog.exec_()
+        result = dialog.exec()
         if result:
             filter_expr = dialog.get_filter_expression()
             row_info['filter_expression'] = filter_expr
@@ -10443,15 +11148,18 @@ class WindSuitability:
             
             if layer_crs.isGeographic():
                 # Reproject to single analysis CRS for buffering (no mid-workflow CRS change)
-                utm_crs = PROJECT_CRS_METRIC
+                utm_crs = self._metric_analysis_crs()
+                if utm_crs is None or not utm_crs.isValid():
+                    print("  [PERF] No confirmed analysis CRS; cannot buffer a geographic layer.")
+                    return None
                 reprojected_path = os.path.join(tempfile.gettempdir(), f"preferred_reproj_{uuid.uuid4().hex[:8]}.gpkg")
-                print(f"  [PERF] Reprojecting to {PROJECT_CRS_METRIC} for buffering...")
+                print(f"  [PERF] Reprojecting to {utm_crs.authid()} for buffering...")
                 QApplication.processEvents()  # Keep UI responsive
                 try:
                     feedback = QgsProcessingFeedback()
                     processing.run("native:reprojectlayer", {
                         'INPUT': working_layer,
-                        'TARGET_CRS': utm_crs,
+                        'TARGET_CRS': utm_crs.authid(),
                         'OUTPUT': reprojected_path
                     }, feedback=feedback)
                     QApplication.processEvents()  # Keep UI responsive
@@ -10575,8 +11283,8 @@ class WindSuitability:
         reference_crs = prospect_layer.crs()
         if not reference_crs.isValid():
             QMessageBox.warning(self.dlg, "CRS Warning", 
-                              f"AOI layer has invalid CRS. Using {PROJECT_CRS_METRIC} as fallback.")
-            reference_crs = QgsCoordinateReferenceSystem(PROJECT_CRS_METRIC)
+                              "AOI layer has invalid CRS. Define the AOI again so a metric analysis CRS can be confirmed.")
+            return
         else:
             print(f"Single preferred layer - Using AOI CRS: {reference_crs.authid()}")
 
@@ -10857,7 +11565,7 @@ class WindSuitability:
         # Get the reference CRS from the AOI layer FIRST (before using it)
         reference_crs = prospect_layer.crs()
         if not reference_crs.isValid():
-            reference_crs = QgsCoordinateReferenceSystem(PROJECT_CRS_METRIC)
+            reference_crs = self._metric_analysis_crs()
         
         # Save initial AOI layer to temporary file for processing chain
         # IMPORTANT: Preserve the original CRS - don't let save_layer_to_temp change it
@@ -10880,7 +11588,7 @@ class WindSuitability:
                 
                 # Load the original layer again and save with explicit CRS preservation
                 # Use VectorFileWriter to ensure CRS is preserved
-                from qgis.core import QgsVectorFileWriter, QgsCoordinateReferenceSystem
+                from qgis.core import QgsCoordinateReferenceSystem
                 fixed_path = os.path.join(tempfile.gettempdir(), f"prospect_crs_preserved_{uuid.uuid4().hex[:8]}.gpkg")
                 try:
                     # Save with explicit CRS
@@ -10893,7 +11601,7 @@ class WindSuitability:
                         QgsCoordinateTransformContext(),
                         options
                     )
-                    if error[0] == QgsVectorFileWriter.NoError and os.path.exists(fixed_path):
+                    if error[0] == QgsVectorFileWriter.WriterError.NoError and os.path.exists(fixed_path):
                         # Verify the CRS is correct
                         verify_layer = QgsVectorLayer(fixed_path, "Verify", "ogr")
                         if verify_layer.isValid() and verify_layer.crs().authid() == reference_crs.authid():
@@ -11098,7 +11806,6 @@ class WindSuitability:
                 if not test_layer.crs().isValid() or test_layer.crs().authid() != reference_crs.authid():
                     print(f"CRS Fix: extractbylocation output has wrong CRS. Setting to {reference_crs.authid()}")
                     # Use VectorFileWriter to preserve CRS correctly
-                    from qgis.core import QgsVectorFileWriter
                     crs_fixed_path = os.path.join(tempfile.gettempdir(), f"prospect_crs_fixed_{uuid.uuid4().hex[:8]}.gpkg")
                     try:
                         # CRITICAL: Use REAL reprojection, NEVER setCrs
@@ -11151,7 +11858,7 @@ class WindSuitability:
                                         QgsCoordinateTransformContext(),
                                         options
                                     )
-                                    if error[0] == QgsVectorFileWriter.NoError and os.path.exists(crs_restored_path):
+                                    if error[0] == QgsVectorFileWriter.WriterError.NoError and os.path.exists(crs_restored_path):
                                         extract_path = crs_restored_path
                                         test_layer = QgsVectorLayer(extract_path, "Test", "ogr")
                                 except Exception as _be_exc:
@@ -11212,7 +11919,6 @@ class WindSuitability:
             # CRITICAL: Verify and fix CRS FIRST before any other operations
             if not result_layer.crs().isValid() or result_layer.crs().authid() != reference_crs.authid():
                 print(f"FINAL LAYER CRS FIX: Current CRS is {result_layer.crs().authid() if result_layer.crs().isValid() else 'INVALID'}, should be {reference_crs.authid()}")
-                from qgis.core import QgsVectorFileWriter
                 crs_final_path = os.path.join(tempfile.gettempdir(), f"prospect_final_crs_{uuid.uuid4().hex[:8]}.gpkg")
                 try:
                     # CRITICAL: Use REAL reprojection, NEVER setCrs
@@ -11382,14 +12088,40 @@ class WindSuitability:
         if 0 <= index < len(hints):
             lbl.setText(hints[index])
 
+    def _rectangle_draw_status(self, message):
+        """Show compact live width×height while dragging a rectangle AOI."""
+        try:
+            mw = self.iface.mainWindow() if self.iface else None
+            if mw is not None and hasattr(mw, "statusBar") and mw.statusBar():
+                mw.statusBar().showMessage(message or "", 0 if message else 1)
+                return
+        except Exception as _be_exc:
+            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_rectangle_draw_status")
+        try:
+            if message:
+                self.canvas.setToolTip(message)
+            else:
+                self.canvas.setToolTip("")
+        except Exception as _be_exc:
+            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_rectangle_draw_status_tip")
+
     def select_area_rectangle(self):
         self._prepare_new_aoi_definition()
-        self.tool_rectangle = RectangleMapTool(self.canvas, self.area_selected)
+        self.tool_rectangle = RectangleMapTool(
+            self.canvas,
+            self.area_selected,
+            on_cancelled=None,
+            parent=self,
+            status_callback=self._rectangle_draw_status,
+        )
         self.canvas.setMapTool(self.tool_rectangle)
         QMessageBox.information(
             self.dlg,
             self.tr("Define AOI"),
-            self.tr("Draw a rectangle on the map to define the Area of Interest."),
+            self.tr(
+                "Press and drag on the map to draw a rectangle AOI. "
+                "Release to confirm. Esc cancels."
+            ),
         )
 
     def select_area_polygon(self):
@@ -11464,20 +12196,173 @@ class WindSuitability:
         if not self.canvas or not hasattr(self.canvas, "scene") or not self.canvas.scene():
             return
         canvas_crs = self.canvas.mapSettings().destinationCrs()
-        display_geom = QgsGeometry(self.current_aoi)
+        display_geom = densify_polygon_for_crs_transform(QgsGeometry(self.current_aoi))
         if self.analysis_crs.isValid() and canvas_crs.isValid() and self.analysis_crs.authid() != canvas_crs.authid():
             tr = QgsCoordinateTransform(self.analysis_crs, canvas_crs, QgsProject.instance())
             try:
                 display_geom.transform(tr)
             except Exception as _be_exc:
                 _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L11466")
-        rubber_band = QgsRubberBand(self.canvas, QgsWkbTypes.PolygonGeometry)
+        rubber_band = QgsRubberBand(self.canvas, QgsWkbTypes.GeometryType.PolygonGeometry)
         qt_constants = self.get_qt_constants()
         rubber_band.setColor(qt_constants["red"])
         rubber_band.setFillColor(QColor(0, 0, 0, 0))
         rubber_band.setWidth(2)
         rubber_band.setToGeometry(display_geom, None)
         self._last_rubber_band = rubber_band
+
+    def _metric_analysis_crs(self):
+        """Return the confirmed metric analysis CRS, or None if the user has not set an AOI."""
+        crs = getattr(self, "analysis_crs", None)
+        ok, _msg = validate_metric_analysis_crs(crs)
+        if ok:
+            return crs
+        aoi = None
+        try:
+            aoi = self.get_user_aoi_layer()
+        except (RuntimeError, AttributeError):
+            aoi = getattr(self, "user_aoi_layer", None)
+        if aoi is not None and aoi.isValid():
+            ok, _msg = validate_metric_analysis_crs(aoi.crs())
+            if ok:
+                self.analysis_crs = aoi.crs()
+                return self.analysis_crs
+        return None
+
+    def _refresh_analysis_crs_label(self):
+        label = getattr(self.dlg, "lbl_analysis_crs", None) if self.dlg else None
+        if label is None:
+            return
+        crs = self._metric_analysis_crs()
+        if crs is None:
+            label.setText(self.tr("Analysis CRS: not set yet. Draw or load an Area of Interest."))
+            return
+        note = self.tr("confirmed by you") if getattr(self, "analysis_crs_user_override", False) else self.tr("suggested from the AOI")
+        label.setText(self.tr("Analysis CRS: {0} ({1})").format(crs_display_label(crs), note))
+
+    def _confirm_analysis_crs(self, suggested):
+        """Ask the user to keep the suggested CRS or pick another metric CRS."""
+        ok, _msg = validate_metric_analysis_crs(suggested)
+        if not ok:
+            return suggested
+        if getattr(self, "_skip_analysis_crs_prompt", False):
+            return suggested
+        yes = getattr(getattr(QMessageBox, "StandardButton", QMessageBox), "Yes", 1)
+        no = getattr(getattr(QMessageBox, "StandardButton", QMessageBox), "No", 0)
+        span_note = ""
+        aoi = self.get_user_aoi_layer()
+        if aoi is not None and aoi.isValid():
+            feat = next(aoi.getFeatures(), None)
+            if feat is not None and feat.geometry() and not feat.geometry().isEmpty():
+                span_note = utm_zone_span_note(feat.geometry(), aoi.crs())
+        message = self.tr(
+            "Suggested analysis CRS:\n{0}\n\n"
+            "Wind Site Select will use this projected CRS for clipping, buffers, slope, "
+            "spatial filters, and MCA.\n\n"
+            "Use this CRS?"
+        ).format(crs_display_label(suggested))
+        if span_note:
+            message = message + "\n\n" + self.tr(span_note)
+        answer = QMessageBox.question(
+            self.dlg,
+            self.tr("Analysis CRS"),
+            message,
+            yes | no,
+            yes,
+        )
+        if answer == yes:
+            return suggested
+        picked = self._pick_metric_analysis_crs(suggested)
+        return picked if picked is not None else suggested
+
+    def _pick_metric_analysis_crs(self, current=None):
+        from qgis.gui import QgsProjectionSelectionDialog
+
+        dialog = QgsProjectionSelectionDialog(self.dlg)
+        if current is not None and current.isValid():
+            try:
+                dialog.setCrs(current)
+            except Exception as exc:
+                _rl.best_effort_ignore(exc, "wind_suitability.py:_pick_metric_analysis_crs")
+        if dialog.exec() != int(getattr(getattr(QDialog, "DialogCode", QDialog), "Accepted", 1)):
+            return None
+        chosen = dialog.crs()
+        ok, message = validate_metric_analysis_crs(chosen)
+        if not ok:
+            QMessageBox.warning(self.dlg, self.tr("Analysis CRS"), message)
+            return None
+        return chosen
+
+    def _replace_user_aoi_in_crs(self, target_crs):
+        """Reproject the current user AOI into target_crs and keep that CRS for the run."""
+        layer = self.get_user_aoi_layer()
+        if layer is None or not layer.isValid():
+            self.analysis_crs = target_crs
+            return
+        feat = next(layer.getFeatures(), None)
+        if feat is None or not feat.geometry() or feat.geometry().isEmpty():
+            self.analysis_crs = target_crs
+            return
+        geometry = QgsGeometry(feat.geometry())
+        source = layer.crs()
+        if source.isValid() and source.authid() != target_crs.authid():
+            transform = QgsCoordinateTransform(source, target_crs, QgsProject.instance())
+            geometry.transform(transform)
+        new_layer = QgsVectorLayer(
+            "Polygon?crs={}".format(target_crs.authid()),
+            "AOI_MASTER",
+            "memory",
+        )
+        new_feat = QgsFeature()
+        new_feat.setGeometry(geometry)
+        new_layer.dataProvider().addFeature(new_feat)
+        new_layer.updateExtents()
+        try:
+            self._remove_user_aoi_layers_from_project()
+        except Exception as exc:
+            _rl.best_effort_ignore(exc, "wind_suitability.py:_replace_user_aoi_in_crs")
+        self.user_aoi_layer = new_layer
+        self.aoi_master_layer = new_layer
+        self.analysis_crs = target_crs
+        self.analysis_crs_user_override = True
+        try:
+            self._register_user_aoi_layer(new_layer)
+        except Exception as exc:
+            _rl.best_effort_ignore(exc, "wind_suitability.py:_replace_user_aoi_register")
+        self.aoi_extent = new_layer.extent()
+        self.current_aoi = QgsGeometry(geometry)
+        self._update_aoi_display_from_layer(new_layer)
+        try:
+            new_layer.setCustomProperty("wind_plugin_user_aoi", True)
+            new_layer.setName(self.tr("Wind Site Select AOI"))
+            QgsProject.instance().addMapLayer(new_layer, False)
+        except Exception as exc:
+            _rl.best_effort_ignore(exc, "wind_suitability.py:_replace_user_aoi_add")
+        try:
+            self._invalidate_spatial_outputs_for_aoi_change(reason="analysis_crs_changed")
+        except Exception as exc:
+            _rl.best_effort_ignore(exc, "wind_suitability.py:_replace_user_aoi_invalidate")
+        self.invalidate_all_excluded_layer_caches()
+
+    def _on_change_analysis_crs_clicked(self):
+        current = self._metric_analysis_crs()
+        if current is None:
+            QMessageBox.information(
+                self.dlg,
+                self.tr("Analysis CRS"),
+                self.tr("Define an Area of Interest first. The plugin will then suggest a CRS."),
+            )
+            return
+        chosen = self._pick_metric_analysis_crs(current)
+        if chosen is None or chosen.authid() == current.authid():
+            return
+        self._replace_user_aoi_in_crs(chosen)
+        self._refresh_analysis_crs_label()
+        QMessageBox.information(
+            self.dlg,
+            self.tr("Analysis CRS"),
+            self.tr("Analysis will continue in {0}.").format(crs_display_label(chosen)),
+        )
 
     def _finalize_aoi_from_geometry(self, geometry, source_crs, axis_align_in_analysis_crs=False):
         """
@@ -11515,13 +12400,36 @@ class WindSuitability:
         except Exception as _be_exc:
             _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L11509")
 
-    def area_selected(self, rect):
+        confirmed = self._confirm_analysis_crs(aoi_vec.crs())
+        ok, _msg = validate_metric_analysis_crs(confirmed)
+        if ok and confirmed.authid() != aoi_vec.crs().authid():
+            self.analysis_crs_user_override = True
+            self._replace_user_aoi_in_crs(confirmed)
+        else:
+            self.analysis_crs_user_override = False
+            self.analysis_crs = aoi_vec.crs()
+        self._refresh_analysis_crs_label()
+
+    def area_selected(self, geometry):
+        """
+        Commit a rectangle AOI drawn on the canvas.
+
+        ``geometry`` is a screen-aligned polygon in the map canvas destination
+        CRS. It is densified before reprojection into the analysis CRS so the
+        stored AOI matches the live preview. Do **not** snap to an
+        analysis-CRS axis-aligned bbox here — that made the redistributed
+        rubber band appear tilted relative to the canvas.
+        """
         try:
-            if not rect or rect.isEmpty() or rect.width() <= 0 or rect.height() <= 0:
+            if not geometry or geometry.isEmpty():
                 return
             canvas_crs = self.canvas.mapSettings().destinationCrs()
-            geom = QgsGeometry.fromRect(rect)
-            self._finalize_aoi_from_geometry(geom, canvas_crs, axis_align_in_analysis_crs=True)
+            geom = densify_polygon_for_crs_transform(QgsGeometry(geometry))
+            # Preserve the canvas-drawn area; MCA may still optionally
+            # axis-align later for grid construction via _maybe_axis_align_aoi_layer.
+            self._finalize_aoi_from_geometry(
+                geom, canvas_crs, axis_align_in_analysis_crs=False
+            )
             QMessageBox.information(self.dlg, self.tr("Area Selected"), self._aoi_selection_summary_message())
             self.invalidate_all_excluded_layer_caches()
         except Exception as e:
@@ -11536,7 +12444,7 @@ class WindSuitability:
     def apply_binary_symbology(self, layer, color, label):
         shader = QgsRasterShader()
         ramp = QgsColorRampShader()
-        ramp.setColorRampType(QgsColorRampShader.Discrete)
+        ramp.setColorRampType(QgsColorRampShader.Type.Discrete)
         
         # Convert color to QColor if needed (handles both QColor objects and integer RGB values)
         if isinstance(color, QColor):
@@ -11571,7 +12479,7 @@ class WindSuitability:
         """
         shader = QgsRasterShader()
         ramp = QgsColorRampShader()
-        ramp.setColorRampType(QgsColorRampShader.Discrete)
+        ramp.setColorRampType(QgsColorRampShader.Type.Discrete)
         qt_constants = self.get_qt_constants()
         # Value 1 (presence) shown in green, Value 0 (absence) transparent
         ramp.setColorRampItemList([
@@ -11596,7 +12504,7 @@ class WindSuitability:
         if not isinstance(layer, QgsVectorLayer):
             return
         
-        if layer.geometryType() != QgsWkbTypes.PolygonGeometry:
+        if layer.geometryType() != QgsWkbTypes.GeometryType.PolygonGeometry:
             return
         
         try:
@@ -11618,7 +12526,7 @@ class WindSuitability:
                             fill_layer.setStrokeStyle(Qt.PenStyle.NoPen)
                         else:
                             # PyQt5 style
-                            fill_layer.setStrokeStyle(Qt.NoPen)
+                            fill_layer.setStrokeStyle(Qt.PenStyle.NoPen)
                     except (AttributeError, TypeError):
                         # Fallback: use numeric value 0 for NoPen
                         fill_layer.setStrokeStyle(0)
@@ -11632,6 +12540,56 @@ class WindSuitability:
             layer.triggerRepaint()
         except Exception as e:
             print(f"  Warning: Could not apply symbology to polygon layer: {str(e)}")
+
+    def apply_suitable_area_hatch_symbology(self, layer):
+        """
+        Show Final Suitable Areas as a dark cross-hatch with a solid outline.
+
+        The fill stays transparent so the basemap remains visible, matching a
+        screening map rather than a solid pink overlay.
+        """
+        if not isinstance(layer, QgsVectorLayer):
+            return
+        if layer.geometryType() != QgsWkbTypes.GeometryType.PolygonGeometry:
+            return
+        try:
+            # Qt hatch brushes lose their line colour when the fill is made transparent.
+            # Line-pattern fills keep a visible cross-hatch and a transparent background.
+            symbol = QgsFillSymbol()
+            outline = QgsSimpleFillSymbolLayer()
+            outline.setColor(QColor(0, 0, 0, 0))
+            try:
+                outline.setFillColor(QColor(0, 0, 0, 0))
+            except (AttributeError, TypeError):
+                pass
+            outline.setStrokeColor(QColor(15, 15, 15, 255))
+            outline.setStrokeWidth(0.46)
+            try:
+                if hasattr(Qt, "PenStyle"):
+                    outline.setStrokeStyle(Qt.PenStyle.SolidLine)
+                else:
+                    outline.setStrokeStyle(Qt.SolidLine)
+            except (AttributeError, TypeError):
+                outline.setStrokeStyle(1)
+            symbol.changeSymbolLayer(0, outline)
+            mm = (
+                QgsUnitTypes.RenderUnit.RenderMillimeters
+                if hasattr(QgsUnitTypes, "RenderUnit")
+                else QgsUnitTypes.RenderMillimeters
+            )
+            for angle in (45.0, 135.0):
+                hatch = QgsLinePatternFillSymbolLayer()
+                hatch.setAngle(angle)
+                hatch.setDistance(1.8)
+                hatch.setDistanceUnit(mm)
+                hatch.setColor(QColor(25, 25, 25, 255))
+                symbol.appendSymbolLayer(hatch)
+            renderer = QgsSingleSymbolRenderer(symbol)
+            layer.setRenderer(renderer)
+            layer.setOpacity(1.0)
+            layer.triggerRepaint()
+        except Exception as e:
+            print("  Warning: Could not apply suitable-area hatch symbology: {}".format(e))
 
     def align_raster_to_reference(self, reference_path, to_align_path, output_path):
         ref_layer = QgsRasterLayer(reference_path, "ref")
@@ -11888,11 +12846,14 @@ class WindSuitability:
             QMessageBox.critical(self.dlg, self.tr("Invalid Raster"), self.tr(f"Could not load {output_name}."))
             return False
         raster_crs = raster_layer.crs()
-        canvas_crs = self.canvas.mapSettings().destinationCrs()
-        if self.analysis_crs and self.analysis_crs.isValid():
-            output_crs = self.analysis_crs
-        else:
-            output_crs = QgsCoordinateReferenceSystem(PROJECT_CRS_METRIC)
+        output_crs = self._metric_analysis_crs()
+        if output_crs is None or not output_crs.isValid():
+            QMessageBox.warning(
+                self.dlg,
+                self.tr("Analysis CRS"),
+                self.tr("Define an Area of Interest and confirm a metric analysis CRS before clipping."),
+            )
+            return False
         op = (output_path or "").strip()
         if not op or not op.lower().endswith(".tif"):
             self.ensure_output_dirs(self.output_dir or self.get_plugin_temp_dir())
@@ -11912,7 +12873,7 @@ class WindSuitability:
             )
 
         self._last_clip_branch = "extent_clip"
-        aoi_crs = self.analysis_crs if (self.analysis_crs and self.analysis_crs.isValid()) else canvas_crs
+        aoi_crs = output_crs
         transform = QgsCoordinateTransform(aoi_crs, raster_crs, QgsProject.instance())
         transformed_rect = transform.transformBoundingBox(self.aoi_extent)
         self._release_and_remove_path(output_path)
@@ -12155,7 +13116,7 @@ class WindSuitability:
                     QgsMessageLog.logMessage(
                         "[DEBUG] Bathymetry clipped output overwritten with AOI-clipped->master alignment: {}".format(clipped_dem),
                         "WindSuitability",
-                        Qgis.Info,
+                        Qgis.MessageLevel.Info,
                     )
             # Keep clipped DEM immutable (do not overwrite it in later steps).
             self.depth_result_path = clipped_dem
@@ -12241,7 +13202,7 @@ class WindSuitability:
             QMessageBox.warning(
                 self.dlg,
                 self.tr("Wind Analysis"),
-                self.tr("Master wind grid is missing. Run wind clip first to create the EPSG:3035 master raster."),
+                self.tr("Master wind grid is missing. Run wind clip first to create the analysis-CRS master raster."),
             )
             return
         try:
@@ -12269,7 +13230,7 @@ class WindSuitability:
                 'INPUT_F': None, 'BAND_F': -1,
                 'FORMULA': f'(A >= {min_wind}) * (A <= {max_wind})',
                 'OUTPUT': temp_output,
-                'RTYPE': 1,  # Byte output
+                'RTYPE': 0,  # Byte; RTYPE 1 is Int16
                 'EXTRA': '', 'OPTIONS': '',
                 'OUTPUT_EXTENT': None, 'OUTPUT_PROJECTION': None
             })
@@ -12293,31 +13254,27 @@ class WindSuitability:
                 self.tr("Wind analysis did not produce a valid output raster.\n\n{0}").format(err),
             )
             return
-        # Type-aware: Byte cannot store MCA_NODATA; coerces to BINARY_BYTE_NODATA.
-        self._set_raster_nodata(temp_output, MCA_NODATA)
-        replaced, replace_err = self._replace_raster_atomically(temp_output, output_path)
-        if not replaced:
+        byte_output, norm_err = self._byte_binary_analysis_output(
+            temp_output, master_wind, "wind_analysis_byte"
+        )
+        if not byte_output:
             QMessageBox.critical(
                 self.dlg,
                 self.tr("Wind Analysis"),
-                self.tr("Failed to write wind analysis to:\n{0}\n\n{1}").format(
-                    output_path, replace_err or ""
+                self.tr("Wind analysis did not produce a valid Byte output raster.\n\n{0}").format(
+                    norm_err or ""
                 ),
             )
             return
-        self._remove_raster_layers_for_disk_path(output_path)
-        layer = QgsRasterLayer(output_path, self._unique_map_layer_name(self.tr("Wind analysis")))
-        if layer.isValid():
-            qt_constants = self.get_qt_constants()
-            self.apply_binary_symbology(layer, qt_constants['green'], self.tr("Suitable"))
-            QgsProject.instance().addMapLayer(layer)
-            self._refresh_map_after_raster_layer_added(layer)
-        else:
-            QMessageBox.warning(
-                self.dlg,
-                self.tr("Wind Analysis"),
-                self.tr("Output was written but failed to load in QGIS:\n{0}").format(output_path),
-            )
+        self._publish_analysis_raster_result(
+            byte_output,
+            output_path,
+            reference_path=master_wind,
+            line_edit_attr="lineEditWindAnalysisPath",
+            layer_title=self.tr("Wind analysis"),
+            symbology_color_key="green",
+            dialog_title=self.tr("Wind Analysis"),
+        )
 
     def run_depth_analysis(self):
         input_path = (self.dlg.lineEditBathymetryPath.text() or "").strip()
@@ -12445,7 +13402,7 @@ class WindSuitability:
                 'INPUT_F': None, 'BAND_F': -1,
                 'FORMULA': f'(A >= {min_depth}) * (A <= {max_depth})',
                 'OUTPUT': temp_output,
-                'RTYPE': 1,  # Byte output
+                'RTYPE': 0,  # Byte; RTYPE 1 is Int16
                 'EXTRA': '', 'OPTIONS': '',
                 'OUTPUT_EXTENT': None, 'OUTPUT_PROJECTION': None
             })
@@ -12469,31 +13426,27 @@ class WindSuitability:
                 self.tr("Depth analysis did not produce a valid output raster.\n\n{0}").format(err),
             )
             return
-        # Type-aware: Byte cannot store MCA_NODATA; coerces to BINARY_BYTE_NODATA.
-        self._set_raster_nodata(temp_output, MCA_NODATA)
-        replaced, replace_err = self._replace_raster_atomically(temp_output, output_path)
-        if not replaced:
+        byte_output, norm_err = self._byte_binary_analysis_output(
+            temp_output, master_wind, "depth_analysis_byte"
+        )
+        if not byte_output:
             QMessageBox.critical(
                 self.dlg,
                 self.tr("DEM / Depth Analysis"),
-                self.tr("Failed to write depth analysis to:\n{0}\n\n{1}").format(
-                    output_path, replace_err or ""
+                self.tr("DEM / Depth analysis did not produce a valid Byte output raster.\n\n{0}").format(
+                    norm_err or ""
                 ),
             )
             return
-        self._remove_raster_layers_for_disk_path(output_path)
-        layer = QgsRasterLayer(output_path, self._unique_map_layer_name(self.tr("DEM / depth analysis")))
-        if layer.isValid():
-            qt_constants = self.get_qt_constants()
-            self.apply_binary_symbology(layer, qt_constants['blue'], self.tr("Suitable"))
-            QgsProject.instance().addMapLayer(layer)
-            self._refresh_map_after_raster_layer_added(layer)
-        else:
-            QMessageBox.warning(
-                self.dlg,
-                self.tr("DEM / Depth Analysis"),
-                self.tr("Output was written but failed to load in QGIS:\n{0}").format(output_path),
-            )
+        self._publish_analysis_raster_result(
+            byte_output,
+            output_path,
+            reference_path=master_wind,
+            line_edit_attr="lineEditDepthAnalysisPath",
+            layer_title=self.tr("DEM / depth analysis"),
+            symbology_color_key="blue",
+            dialog_title=self.tr("DEM / Depth Analysis"),
+        )
 
     def find_prospect_area(self):
         """
@@ -12561,14 +13514,14 @@ class WindSuitability:
         QgsMessageLog.logMessage(
             "Prospect merge: A={0} B={1} -> {2} (via temp)".format(wind_path, depth_path, final_output),
             "WindSuitability",
-            Qgis.Info,
+            Qgis.MessageLevel.Info,
         )
         ok, err_detail = self._multiply_rasters_same_grid(wind_path, depth_path, temp_output)
         if not ok:
             QgsMessageLog.logMessage(
                 "Prospect QgsRasterCalculator: {0}; trying GDAL fallback.".format(err_detail),
                 "WindSuitability",
-                Qgis.Warning,
+                Qgis.MessageLevel.Warning,
             )
             ok_gdal, err_gdal = self._multiply_rasters_gdal_fallback(wind_path, depth_path, temp_output)
             if not ok_gdal:
@@ -12849,7 +13802,7 @@ class WindSuitability:
                     item_is_user_checkable = Qt.ItemFlag.ItemIsUserCheckable
                 elif hasattr(Qt, 'ItemIsUserCheckable'):
                     # PyQt5 style - direct access
-                    item_is_user_checkable = Qt.ItemIsUserCheckable
+                    item_is_user_checkable = Qt.ItemFlag.ItemIsUserCheckable
                 else:
                     # Fallback to numeric value
                     item_is_user_checkable = 0x0001
@@ -12864,8 +13817,8 @@ class WindSuitability:
                     unchecked = Qt.CheckState.Unchecked
                 else:
                     # PyQt5 style
-                    checked = Qt.Checked
-                    unchecked = Qt.Unchecked
+                    checked = Qt.CheckState.Checked
+                    unchecked = Qt.CheckState.Unchecked
             except (AttributeError, TypeError):
                 # Fallback to numeric values
                 checked = 2  # Qt.Checked
@@ -12889,10 +13842,10 @@ class WindSuitability:
                 elif hasattr(Qt, 'red'):
                     # PyQt5 style - try direct access with error handling
                     try:
-                        qt_red = Qt.red
-                        qt_green = Qt.green
-                        qt_blue = Qt.blue
-                        qt_transparent = Qt.transparent
+                        qt_red = Qt.GlobalColor.red
+                        qt_green = Qt.GlobalColor.green
+                        qt_blue = Qt.GlobalColor.blue
+                        qt_transparent = Qt.GlobalColor.transparent
                     except (AttributeError, TypeError):
                         # If direct access fails, use QColor
                         qt_red = QColor(255, 0, 0).rgb()
@@ -12968,9 +13921,9 @@ class WindSuitability:
                 powerline_buffer = layer
             elif "prospect" in lname and ("area" in lname or "raster" in lname):
                 prospect_raster_layer = layer
-            elif "prospect" in lname and layer.geometryType() == QgsWkbTypes.PolygonGeometry:
+            elif "prospect" in lname and layer.geometryType() == QgsWkbTypes.GeometryType.PolygonGeometry:
                 prospect_polygon = layer
-            elif "buffer" in lname and layer.geometryType() == QgsWkbTypes.PolygonGeometry:
+            elif "buffer" in lname and layer.geometryType() == QgsWkbTypes.GeometryType.PolygonGeometry:
                 powerline_buffer = layer
             elif "prospect without protected areas" in lname:
                 protected_areas_result = layer
@@ -13174,7 +14127,7 @@ class WindSuitability:
         protected_layer = None
         for layer in QgsProject.instance().mapLayers().values():
             lname = layer.name().lower()
-            if "protected" in lname and layer.geometryType() == QgsWkbTypes.PolygonGeometry:
+            if "protected" in lname and layer.geometryType() == QgsWkbTypes.GeometryType.PolygonGeometry:
                 protected_layer = layer
                 break
         
@@ -13279,12 +14232,15 @@ class WindSuitability:
                                       "Geographic CRS detected. Reprojecting to UTM for accurate buffering...")
                 
                 # Reproject to single analysis CRS (no mid-workflow CRS change)
-                utm_crs = PROJECT_CRS_METRIC
+                utm_crs = self._metric_analysis_crs()
+                if utm_crs is None or not utm_crs.isValid():
+                    QMessageBox.warning(self.dlg, "Analysis CRS", "Define an Area of Interest and confirm a metric CRS first.")
+                    return
                 
                 reprojected_protected = os.path.join(tempfile.gettempdir(), f"reprojected_protected_{os.getpid()}.gpkg")
                 processing.run("native:reprojectlayer", {
                     'INPUT': protected_layer,
-                    'TARGET_CRS': utm_crs,
+                    'TARGET_CRS': utm_crs.authid(),
                     'OUTPUT': reprojected_protected
                 })
                 
@@ -13292,7 +14248,7 @@ class WindSuitability:
                     protected_layer_for_buffer = QgsVectorLayer(reprojected_protected, "Reprojected Protected", "ogr")
                     if protected_layer_for_buffer.isValid():
                         QMessageBox.information(self.dlg, "Reprojection Success", 
-                                              f"Successfully reprojected to {PROJECT_CRS_METRIC}\n"
+                                              f"Successfully reprojected to {utm_crs.authid()}\n"
                                               f"Now creating buffer with {buffer_distance}m")
                         
                         # Create buffer in projected CRS
@@ -13640,7 +14596,7 @@ TIPS:
 • Check your results visually on the map
         """
         
-        from qgis.PyQt.QtWidgets import QDialog, QVBoxLayout, QTextEdit, QPushButton
+        from qgis.PyQt.QtWidgets import QDialog, QVBoxLayout, QPushButton
         dialog = QDialog(self.dlg)
         dialog.setWindowTitle("Protected Areas Workflow Help")
         dialog.setModal(True)
@@ -13658,10 +14614,7 @@ TIPS:
         layout.addWidget(close_button)
         
         dialog.setLayout(layout)
-        if hasattr(dialog, 'exec'):
-            dialog.exec()
-        else:
-            dialog.exec_()
+        dialog.exec()
 
     def save_output(self):
         QMessageBox.information(self.dlg, self.tr("Save"), self.tr("Saving the suitability map (simulation)."))
@@ -13689,11 +14642,11 @@ TIPS:
                 header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)  # Role
                 header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)  # Include
             else:
-                header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-                header.setSectionResizeMode(1, QHeaderView.Stretch)
-                header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-                header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-                header.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+                header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+                header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+                header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+                header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+                header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         except (AttributeError, TypeError):
             header.setSectionResizeMode(0, 3)
             header.setSectionResizeMode(1, 2)
@@ -13798,13 +14751,13 @@ TIPS:
             gt = vector_layer.geometryType()
         except Exception:
             return "Unknown"
-        if gt == QgsWkbTypes.PointGeometry:
+        if gt == QgsWkbTypes.GeometryType.PointGeometry:
             return "Point"
-        if gt == QgsWkbTypes.LineGeometry:
+        if gt == QgsWkbTypes.GeometryType.LineGeometry:
             return "Line"
-        if gt == QgsWkbTypes.PolygonGeometry:
+        if gt == QgsWkbTypes.GeometryType.PolygonGeometry:
             return "Polygon"
-        if gt == QgsWkbTypes.NullGeometry:
+        if gt == QgsWkbTypes.GeometryType.NullGeometry:
             return "Null"
         return "Unknown"
 
@@ -14117,7 +15070,7 @@ TIPS:
                 )
                 return
             try:
-                if selected_layer.geometryType() == QgsWkbTypes.NullGeometry:
+                if selected_layer.geometryType() == QgsWkbTypes.GeometryType.NullGeometry:
                     QMessageBox.warning(
                         self.dlg,
                         self.tr("Unsupported geometry"),
@@ -14175,7 +15128,7 @@ TIPS:
                 QgsMessageLog.logMessage(
                     "[WindSuitability] Proximity using current spatial_filtered master grid: {}".format(master_path),
                     "WindSuitability",
-                    Qgis.Info,
+                    Qgis.MessageLevel.Info,
                 )
             else:
                 print(f"  [MCA] Input detected as vector; will use as binary criterion (rasterization only)")
@@ -14190,7 +15143,7 @@ TIPS:
                             master_name or "master"
                         ),
                         "WindSuitability",
-                        Qgis.Info,
+                        Qgis.MessageLevel.Info,
                     )
                 # Binary fallback: create MCA reference from AOI only when no spatial master exists
                 if not ref_layer or not ref_layer.isValid():
@@ -14253,7 +15206,7 @@ TIPS:
                                 "[WindSuitability] Prospect/spatial filter grid did not overlap the current AOI; "
                                 "using AOI-aligned reference grid at the same resolution.",
                                 "WindSuitability",
-                                Qgis.Warning,
+                                Qgis.MessageLevel.Warning,
                             )
                         else:
                             self._pending_vector_criterion_meta = None
@@ -14315,13 +15268,13 @@ TIPS:
                 # Log geometry type and validity before rasterization
                 geometry_type = selected_layer.geometryType()
                 geometry_type_str = "Unknown"
-                if geometry_type == QgsWkbTypes.PointGeometry:
+                if geometry_type == QgsWkbTypes.GeometryType.PointGeometry:
                     geometry_type_str = "Point"
-                elif geometry_type == QgsWkbTypes.LineGeometry:
+                elif geometry_type == QgsWkbTypes.GeometryType.LineGeometry:
                     geometry_type_str = "Line"
-                elif geometry_type == QgsWkbTypes.PolygonGeometry:
+                elif geometry_type == QgsWkbTypes.GeometryType.PolygonGeometry:
                     geometry_type_str = "Polygon"
-                elif geometry_type == QgsWkbTypes.NullGeometry:
+                elif geometry_type == QgsWkbTypes.GeometryType.NullGeometry:
                     geometry_type_str = "Null"
                 
                 # Check geometry validity by sampling features
@@ -14648,7 +15601,7 @@ TIPS:
             if hasattr(Qt, 'ItemFlag'):
                 item_is_editable = Qt.ItemFlag.ItemIsEditable
             elif hasattr(Qt, 'ItemIsEditable'):
-                item_is_editable = Qt.ItemIsEditable
+                item_is_editable = Qt.ItemFlag.ItemIsEditable
             else:
                 item_is_editable = 0x0002
             layer_item.setFlags(layer_item.flags() & ~item_is_editable)
@@ -14730,6 +15683,24 @@ TIPS:
         if path:
             self.dlg.lineEditSlopeDemPath.setText(path)
             print(f"  [Slope] User selected DEM: {path}")
+
+    def _ensure_ordered_slope_thresholds(self, force_defaults=False):
+        """Keep Good / Moderate / Max in order. Defaults are 1°, 3°, 5°."""
+        dlg = getattr(self, "dlg", None)
+        if dlg is None:
+            return
+        spins = (
+            getattr(dlg, "spinSlopeGood", None),
+            getattr(dlg, "spinSlopeModerate", None),
+            getattr(dlg, "spinSlopeMax", None),
+        )
+        if any(spin is None for spin in spins):
+            return
+        good, moderate, maximum = (spin.value() for spin in spins)
+        if force_defaults or not (good <= moderate <= maximum):
+            spins[0].setValue(float(GOOD_SLOPE_THRESHOLD))
+            spins[1].setValue(float(MODERATE_SLOPE_THRESHOLD))
+            spins[2].setValue(float(MAX_SLOPE_THRESHOLD))
 
     def add_slope_criterion(self):
         """
@@ -14831,7 +15802,7 @@ TIPS:
             layer = QgsRasterLayer(slope_path, "Slope (temp)", "gdal")
             if layer.isValid():
                 provider = layer.dataProvider()
-                stats = provider.bandStatistics(1, QgsRasterBandStats.All, layer.extent(), 0)
+                stats = provider.bandStatistics(1, QgsRasterBandStats.Stats.All, layer.extent(), 0)
                 smin, smax = stats.minimumValue, stats.maximumValue
                 print(f"  [Slope] Slope statistics: min={smin:.2f}, max={smax:.2f}")
                 if smax > 45.0:
@@ -14945,112 +15916,6 @@ TIPS:
             "Slope suitability raster added to criteria (Beneficial). Set weight and run MCA."
         )
         self._persist_current_mca_criteria_if_possible(reason="add slope criterion")
-
-    def remove_layer_from_weights_table(self):
-        """Remove selected row(s) from the weights table"""
-        if not hasattr(self.dlg, 'tbl_weights'):
-            QMessageBox.warning(self.dlg, "Error", "Weights table not found in dialog.")
-            return
-        
-        table = self.dlg.tbl_weights
-        selected_rows = table.selectionModel().selectedRows()
-        
-        if not selected_rows:
-            QMessageBox.information(self.dlg, "No Selection", 
-                                  "Please select one or more rows to remove.")
-            return
-        
-        # Get row indices (in reverse order to avoid index shifting issues)
-        row_indices = sorted([index.row() for index in selected_rows], reverse=True)
-        
-        # Confirm removal
-        yes = QMessageBox.StandardButton.Yes if hasattr(QMessageBox, "StandardButton") else QMessageBox.Yes
-        no = QMessageBox.StandardButton.No if hasattr(QMessageBox, "StandardButton") else QMessageBox.No
-        if len(row_indices) == 1:
-            layer_name = table.item(row_indices[0], 1).text() if table.item(row_indices[0], 1) else "selected layer"
-            reply = QMessageBox.question(
-                self.dlg,
-                "Confirm Removal",
-                f"Remove '{layer_name}' from the weights table?",
-                yes | no,
-                no
-            )
-        else:
-            reply = QMessageBox.question(
-                self.dlg,
-                "Confirm Removal",
-                f"Remove {len(row_indices)} selected layers from the weights table?",
-                yes | no,
-                no
-            )
-        
-        if reply == yes:
-            # Remove rows
-            for row in row_indices:
-                table.removeRow(row)
-                # Update stored layer references (tolerate missing row keys from older sessions)
-                self.decision_making_layers = [
-                    item for item in self.decision_making_layers 
-                    if item.get('row') != row
-                ]
-            # Rebuild row indices from the live table so restore/import/add stay consistent
-            self._reindex_decision_making_layers()
-            
-            QMessageBox.information(self.dlg, "Removed", 
-                                  f"Removed {len(row_indices)} layer(s) from the table.")
-            self._persist_current_mca_criteria_if_possible(reason="remove criteria layer")
-
-    def validate_weight_cell(self, row, column):
-        """Validate weight input when a cell is changed (only for Weight column)"""
-        if getattr(self, "_suppress_weight_cell_signals", False):
-            return
-        if not hasattr(self.dlg, 'tbl_weights'):
-            return
-        
-        # Only validate the Weight column (column 2)
-        if column != 2:
-            return
-        
-        table = self.dlg.tbl_weights
-        item = table.item(row, column)
-        
-        if not item:
-            return
-        
-        weight_text = item.text().strip()
-        
-        # Try to convert to float
-        try:
-            weight_value = float(weight_text)
-            
-            # Check if >= 0
-            if weight_value < 0:
-                QMessageBox.warning(
-                    self.dlg,
-                    "Invalid Weight",
-                    f"Weight must be a number >= 0.\n"
-                    f"Current value: {weight_text}\n"
-                    f"Please enter a valid weight."
-                )
-                # Reset to 0
-                item.setText("0")
-                return
-            
-            # If valid, format to 2 decimal places
-            item.setText(f"{weight_value:.2f}")
-            self._persist_current_mca_criteria_if_possible(reason="weight cell edit")
-            
-        except ValueError:
-            # Not a valid number — keep previous persisted config; reset UI cell only
-            QMessageBox.warning(
-                self.dlg,
-                "Invalid Weight",
-                f"Weight must be a numeric value.\n"
-                f"Current value: '{weight_text}'\n"
-                f"Please enter a valid number."
-            )
-            # Reset to 0
-            item.setText("0")
 
     def _collect_weight_table_rows(self, included_only=False):
         """
@@ -15504,155 +16369,6 @@ TIPS:
         
         return criteria_list
 
-    # ============================================================================
-    # Decision Making Tab - Phase 2 Methods (Criteria Setup & Validation)
-    # ============================================================================
-
-
-    # ============================================================================
-    # Decision Making Tab - Phase 2 Methods (Criteria Setup & Validation)
-    # ============================================================================
-
-    def validate_criteria(self, show_messages=True):
-        """
-        Validate all criteria and display results in txt_validation_output.
-        Checks: weight validity, role validity, at least one included, layer existence, raster type, CRS validity.
-        """
-        if not hasattr(self.dlg, 'tbl_weights'):
-            QMessageBox.warning(self.dlg, "Error", "Weights table not found in dialog.")
-            return False
-        
-        if not hasattr(self.dlg, 'txt_validation_output'):
-            QMessageBox.warning(self.dlg, "Error", "Validation output text area not found in dialog.")
-            return False
-        
-        # Extract criteria data
-        criteria_list = self.extract_criteria_data()
-        
-        if not criteria_list:
-            validation_text = "No criteria found in the table. Please add at least one layer."
-            self.dlg.txt_validation_output.setPlainText(validation_text)
-            if show_messages:
-                QMessageBox.information(
-                    self.dlg,
-                    "No Criteria",
-                    "No criteria found in the table. Please add at least one layer."
-                )
-            return False
-        
-        # Initialize validation messages
-        validation_messages = []
-        validation_errors = []
-        validation_warnings = []
-        
-        # Track if at least one criterion is included
-        included_count = 0
-        
-        # Validate each criterion
-        for idx, criterion in enumerate(criteria_list):
-            row_num = idx + 1
-            layer_name = criterion['layer_name']
-            weight = criterion['weight']
-            role = criterion['role']
-            include = criterion['include']
-            layer_obj = criterion['layer']
-            
-            # Check if included
-            if include:
-                included_count += 1
-            
-            # Validate weight
-            if not isinstance(weight, (int, float)):
-                validation_errors.append(f"Row {row_num} ({layer_name}): Weight is not numeric (value: {weight})")
-            elif weight < 0:
-                validation_errors.append(f"Row {row_num} ({layer_name}): Weight must be >= 0 (current: {weight})")
-            
-            # Validate role
-            if role not in ["Beneficial", "Penalizing"]:
-                validation_errors.append(f"Row {row_num} ({layer_name}): Role must be 'Beneficial' or 'Penalizing' (current: {role})")
-            
-            # Validate layer existence
-            if not layer_obj:
-                validation_errors.append(f"Row {row_num} ({layer_name}): Layer not found in project")
-            else:
-                # Validate layer type (must be raster)
-                if not isinstance(layer_obj, QgsRasterLayer):
-                    validation_errors.append(f"Row {row_num} ({layer_name}): Layer is not a raster layer (type: {type(layer_obj).__name__})")
-                else:
-                    # Validate layer validity
-                    if not layer_obj.isValid():
-                        validation_errors.append(f"Row {row_num} ({layer_name}): Layer is not valid")
-                    else:
-                        # Validate CRS
-                        crs = layer_obj.crs()
-                        if not crs.isValid():
-                            validation_errors.append(f"Row {row_num} ({layer_name}): Layer has invalid or missing CRS")
-                        else:
-                            # Success message for valid criterion
-                            if include:
-                                validation_messages.append(f"Row {row_num} ({layer_name}): ✓ Valid (Weight: {weight:.2f}%, Role: {role}, CRS: {crs.authid()})")
-        
-        # Check if at least one criterion is included
-        if included_count == 0:
-            validation_errors.append("No criteria are marked as 'Include=True'. Please include at least one criterion.")
-        
-        # Prepare validation output text
-        output_lines = []
-        output_lines.append("=" * 50)
-        output_lines.append("CRITERIA VALIDATION RESULTS")
-        output_lines.append("=" * 50)
-        output_lines.append(f"Total criteria: {len(criteria_list)}")
-        output_lines.append(f"Included criteria: {included_count}")
-        output_lines.append("")
-        
-        if validation_errors:
-            output_lines.append(f"❌ ERRORS ({len(validation_errors)}):")
-            for error in validation_errors:
-                output_lines.append(f"  • {error}")
-            output_lines.append("")
-        
-        if validation_warnings:
-            output_lines.append(f"⚠️ WARNINGS ({len(validation_warnings)}):")
-            for warning in validation_warnings:
-                output_lines.append(f"  • {warning}")
-            output_lines.append("")
-        
-        if validation_messages:
-            output_lines.append(f"✓ VALID CRITERIA ({len(validation_messages)}):")
-            for msg in validation_messages:
-                output_lines.append(f"  {msg}")
-            output_lines.append("")
-        
-        # Note: Checkboxes removed from UI, using default values
-        apply_on_prospect_only = False
-        use_continuous = False
-        
-        output_lines.append("SETTINGS:")
-        output_lines.append(f"  Apply on prospect only: {apply_on_prospect_only}")
-        output_lines.append(f"  Use continuous criteria: {use_continuous}")
-        
-        # Set the validation output
-        validation_text = "\n".join(output_lines)
-        self.dlg.txt_validation_output.setPlainText(validation_text)
-        
-        # Show message box with summary (optional)
-        if show_messages:
-            if validation_errors:
-                QMessageBox.warning(
-                    self.dlg,
-                    "Validation Failed",
-                    f"Found {len(validation_errors)} error(s).\nPlease check the validation output for details."
-                )
-            else:
-                QMessageBox.information(
-                    self.dlg,
-                    "Validation Successful",
-                    f"All {len(criteria_list)} criteria validated successfully.\nReady for Phase 3."
-                )
-        
-        # Return True if validation passed, False otherwise
-        return len(validation_errors) == 0
-
     def _serialize_criteria_for_persistence(self):
         """Build a validated criteria payload from the current weights table (no layer objects)."""
         criteria_list = self.extract_criteria_data() if hasattr(self, "extract_criteria_data") else []
@@ -15815,7 +16531,7 @@ TIPS:
                     QgsMessageLog.logMessage(
                         "[WindSuitability] MCA criteria not persisted (invalid): {}".format(err),
                         "WindSuitability",
-                        Qgis.Warning,
+                        Qgis.MessageLevel.Warning,
                     )
                     return False
             settings = QSettings()
@@ -15828,7 +16544,7 @@ TIPS:
             QgsMessageLog.logMessage(
                 "[WindSuitability] MCA criteria persistence failed: {}".format(e),
                 "WindSuitability",
-                Qgis.Warning,
+                Qgis.MessageLevel.Warning,
             )
             return False
 
@@ -15857,31 +16573,33 @@ TIPS:
                 QgsMessageLog.logMessage(
                     "[WindSuitability] MCA criteria persisted ({})".format(reason),
                     "WindSuitability",
-                    Qgis.Info,
+                    Qgis.MessageLevel.Info,
                 )
             return ok
         except Exception as e:
             QgsMessageLog.logMessage(
                 "[WindSuitability] MCA criteria persist skipped: {}".format(e),
                 "WindSuitability",
-                Qgis.Warning,
+                Qgis.MessageLevel.Warning,
             )
             return False
 
     def _wire_mca_criteria_persistence_signals(self):
-        """Connect dialog-close persistence once (cell/add/remove call persist directly)."""
+        """Connect host-close persistence once (cell/add/remove call persist directly).
+
+        The shared UI is a QWidget panel hosted by QDialog/QgsDockWidget. Do not rely
+        on QDialog.finished — host close/hide is handled via hostClosing.
+        """
         if getattr(self, "_mca_persist_signals_wired", False):
             return
         if not self.dlg:
             return
-        try:
-            # finished(int) fires on accept/reject/close for QDialog
-            self.dlg.finished.connect(self._on_mca_dialog_finished_persist)
-            self._mca_persist_signals_wired = True
-        except Exception as _be_exc:
-            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L15874")
+        # Persistence is wired when hosts are created (_ensure_window_host / _ensure_dock_host).
+        # Mark wired so legacy callers remain no-ops after first UI init.
+        self._mca_persist_signals_wired = True
 
     def _on_mca_dialog_finished_persist(self, _result=0):
+        # Kept for compatibility with any external callers; prefer hostClosing.
         self._persist_current_mca_criteria_if_possible(reason="dialog close")
 
     def _load_criteria_from_project_settings(self):
@@ -16138,23 +16856,143 @@ TIPS:
         mca_run_id = self._current_mca_run_id or (self._active_run_dirs or {}).get("run_id") or _rl.new_run_id("mca")
         grid = self._mca_grid_scores_disk_path()
         smap = self._mca_suitability_map_disk_path()
+        final_aoi = self.final_aoi_validated_path
+        if not final_aoi or not os.path.isfile(final_aoi):
+            final_aoi = _rl.resolve_manifest_final_aoi(root, existing)
+        aoi_for_id = self.final_aoi_layer if self._layer_cpp_alive(self.final_aoi_layer) else None
+        aoi_token = self._aoi_identity_token(aoi_for_id) or self._aoi_identity_token()
+        aoi_fp = self._aoi_fingerprint_slug(aoi_for_id) if final_aoi else None
         section = _rl.build_mca_section(
             root,
             mca_run_id,
             spatial_run_id,
             grid_scores=grid if grid and os.path.isfile(grid) else None,
             suitability_map=smap if smap and os.path.isfile(smap) else None,
+            final_aoi=final_aoi if final_aoi and os.path.isfile(final_aoi) else None,
+            aoi_identity=aoi_token,
+            aoi_fingerprint=aoi_fp,
         )
+        # Preserve earlier final_aoi if full MCA section rebuild omitted it somehow.
+        if not section.get("final_aoi") and isinstance((existing or {}).get("mca"), dict):
+            prev = (existing.get("mca") or {}).get("final_aoi")
+            if prev:
+                section["final_aoi"] = prev
         new_manifest = _rl.update_manifest_after_mca(existing, section)
         ok, err = self._save_current_run_manifest(new_manifest)
         if not ok:
             raise RuntimeError(err or "manifest save failed")
         self._current_mca_run_id = mca_run_id
 
+    def _aoi_fingerprint_slug(self, aoi_layer=None):
+        """Short filesystem-safe fingerprint derived from AOI identity token."""
+        token = self._aoi_identity_token(aoi_layer)
+        if not token:
+            return uuid.uuid4().hex[:8]
+        try:
+            return hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
+        except Exception:
+            return uuid.uuid4().hex[:8]
+
+    def _record_published_final_aoi(self, published_path, fingerprint=None):
+        """
+        Persist the actual published AOI path into session state and current_run.json.
+
+        Critical when immutable fallback is used: consumers must not keep reading
+        a locked final_aoi_validated.gpkg.
+        """
+        path_n = self._normalize_path(published_path)
+        if not path_n or not os.path.isfile(path_n):
+            return False, "Published AOI path missing"
+        self.final_aoi_validated_path = path_n
+        aoi_for_id = self.final_aoi_layer if self._layer_cpp_alive(self.final_aoi_layer) else None
+        fp = fingerprint or self._aoi_fingerprint_slug(aoi_for_id)
+        aoi_token = self._aoi_identity_token(aoi_for_id) or self._aoi_identity_token()
+        try:
+            root = self.get_canonical_results_root()
+            existing, _ = self._load_current_run_manifest()
+            base = dict(existing) if existing else _rl.empty_manifest(
+                self._current_mca_run_id or (self._active_run_dirs or {}).get("run_id")
+            )
+            mca = dict(base.get("mca") or {})
+            if not mca.get("run_id"):
+                mca["run_id"] = (
+                    self._current_mca_run_id
+                    or (self._active_run_dirs or {}).get("run_id")
+                    or base.get("run_id")
+                    or _rl.new_run_id("mca")
+                )
+            if not mca.get("created_at"):
+                mca["created_at"] = _rl.utc_now_iso()
+            mca["final_aoi"] = _rl.path_rel_to_root(root, path_n)
+            if aoi_token:
+                mca["aoi_identity"] = aoi_token
+            if fp:
+                mca["aoi_fingerprint"] = fp
+            spatial_run_id = None
+            if base.get("spatial_filter"):
+                spatial_run_id = (base.get("spatial_filter") or {}).get("run_id")
+            mca["spatial_run_id"] = mca.get("spatial_run_id") or spatial_run_id or self._current_spatial_run_id
+            base["mca"] = mca
+            base["updated_at"] = _rl.utc_now_iso()
+            ok, err = self._save_current_run_manifest(base)
+            if not ok:
+                return False, err or "manifest save failed"
+            self._current_mca_run_id = mca.get("run_id") or self._current_mca_run_id
+            return True, ""
+        except Exception as exc:
+            return False, str(exc)
+
+    def _record_published_mca_score_raster(self, published_path):
+        """Persist the actual published MCA score raster path in session + current_run.json."""
+        path_n = self._normalize_path(published_path)
+        if not path_n or not os.path.isfile(path_n):
+            return False, "Published MCA score raster missing"
+        self.mca_score_raster_export_path = path_n
+        try:
+            root = self.get_canonical_results_root()
+            existing, _ = self._load_current_run_manifest()
+            base = dict(existing) if existing else _rl.empty_manifest(
+                self._current_mca_run_id or (self._active_run_dirs or {}).get("run_id")
+            )
+            mca = dict(base.get("mca") or {})
+            if not mca.get("run_id"):
+                mca["run_id"] = (
+                    self._current_mca_run_id
+                    or (self._active_run_dirs or {}).get("run_id")
+                    or base.get("run_id")
+                    or _rl.new_run_id("mca")
+                )
+            if not mca.get("created_at"):
+                mca["created_at"] = _rl.utc_now_iso()
+            mca["score_raster_export"] = _rl.path_rel_to_root(root, path_n)
+            base["mca"] = mca
+            base["updated_at"] = _rl.utc_now_iso()
+            ok, err = self._save_current_run_manifest(base)
+            if not ok:
+                return False, err or "manifest save failed"
+            return True, ""
+        except Exception as exc:
+            return False, str(exc)
+
+    def _resolve_published_final_aoi_path(self):
+        """Manifest-resolved published AOI path, then session path."""
+        if self.final_aoi_validated_path and os.path.isfile(self.final_aoi_validated_path):
+            return self._normalize_path(self.final_aoi_validated_path)
+        try:
+            root = self.get_canonical_results_root()
+            data, _ = self._load_current_run_manifest()
+            resolved = _rl.resolve_manifest_final_aoi(root, data)
+            if resolved:
+                self.final_aoi_validated_path = resolved
+                return resolved
+        except Exception as _be_exc:
+            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_resolve_published_final_aoi_path")
+        return None
+
     def start_new_mca_analysis(self):
         """Explicit user action: clear MCA criteria/results session (disk files kept)."""
-        yes = QMessageBox.StandardButton.Yes if hasattr(QMessageBox, "StandardButton") else QMessageBox.Yes
-        no = QMessageBox.StandardButton.No if hasattr(QMessageBox, "StandardButton") else QMessageBox.No
+        yes = QMessageBox.StandardButton.Yes if hasattr(QMessageBox, "StandardButton") else QMessageBox.StandardButton.Yes
+        no = QMessageBox.StandardButton.No if hasattr(QMessageBox, "StandardButton") else QMessageBox.StandardButton.No
         reply = QMessageBox.question(
             self.dlg,
             self.tr("New MCA Analysis"),
@@ -16186,7 +17024,7 @@ TIPS:
                 self.tr(
                     "MCA criteria cleared. Use Load Criteria Setup or add criteria to start a new analysis."
                 ),
-                level=Qgis.Info,
+                level=Qgis.MessageLevel.Info,
                 duration=5,
             )
         except Exception as _be_exc:
@@ -16211,8 +17049,8 @@ TIPS:
         row_indices = sorted([index.row() for index in selected_rows], reverse=True)
         
         # Confirm removal
-        yes = QMessageBox.StandardButton.Yes if hasattr(QMessageBox, "StandardButton") else QMessageBox.Yes
-        no = QMessageBox.StandardButton.No if hasattr(QMessageBox, "StandardButton") else QMessageBox.No
+        yes = QMessageBox.StandardButton.Yes if hasattr(QMessageBox, "StandardButton") else QMessageBox.StandardButton.Yes
+        no = QMessageBox.StandardButton.No if hasattr(QMessageBox, "StandardButton") else QMessageBox.StandardButton.No
         if len(row_indices) == 1:
             layer_name = table.item(row_indices[0], 1).text() if table.item(row_indices[0], 1) else "selected layer"
             reply = QMessageBox.question(
@@ -16486,6 +17324,7 @@ TIPS:
 
             # Phase 2: When opening Decision Making tab, pre-fill slope DEM path from workflow if available
             if tab_text == "decision making" and hasattr(self.dlg, 'lineEditSlopeDemPath'):
+                self._ensure_ordered_slope_thresholds()
                 if self.clipped_dem_path and os.path.exists(self.clipped_dem_path):
                     if not (self.dlg.lineEditSlopeDemPath.text() or "").strip():
                         self.dlg.lineEditSlopeDemPath.setText(self.clipped_dem_path)
@@ -16516,7 +17355,7 @@ TIPS:
         for layer_id, layer in QgsProject.instance().mapLayers().items():
             if isinstance(layer, QgsVectorLayer):
                 # Check if it's a polygon layer
-                if layer.geometryType() == QgsWkbTypes.PolygonGeometry:
+                if layer.geometryType() == QgsWkbTypes.GeometryType.PolygonGeometry:
                     # Check for the custom property
                     custom_prop = layer.customProperty('wind_plugin_final_output')
                     if custom_prop is True or custom_prop == 'True' or custom_prop == 'true':
@@ -16590,7 +17429,7 @@ TIPS:
             return final_layer
         
         # Priority 2: Use final_aoi_layer if available and valid
-        if self.final_aoi_layer and isinstance(self.final_aoi_layer, QgsVectorLayer):
+        if self._layer_cpp_alive(self.final_aoi_layer) and isinstance(self.final_aoi_layer, QgsVectorLayer):
             if self.final_aoi_layer.isValid():
                 # Safety check: Verify layer still exists in project
                 layer_id = self.final_aoi_layer.id()
@@ -16622,7 +17461,7 @@ TIPS:
         
         # First, look for layers containing "Prospect Minus" (most likely to be final exclusion result)
         for layer in project_layers:
-            if isinstance(layer, QgsVectorLayer) and layer.geometryType() == QgsWkbTypes.PolygonGeometry:
+            if isinstance(layer, QgsVectorLayer) and layer.geometryType() == QgsWkbTypes.GeometryType.PolygonGeometry:
                 layer_name = layer.name()
                 # Prioritize "Prospect Minus" pattern but exclude intermediate layers
                 if "Prospect Minus" in layer_name and "Final AOI" not in layer_name and "Validated" not in layer_name:
@@ -16633,7 +17472,7 @@ TIPS:
         
         # Then look for other common prospect layer names
         for layer in project_layers:
-            if isinstance(layer, QgsVectorLayer) and layer.geometryType() == QgsWkbTypes.PolygonGeometry:
+            if isinstance(layer, QgsVectorLayer) and layer.geometryType() == QgsWkbTypes.GeometryType.PolygonGeometry:
                 layer_name = layer.name()
                 # Skip intermediate processing layers
                 if "Final AOI" in layer_name or "Validated" in layer_name or "intermediate" in layer_name.lower():
@@ -16668,6 +17507,7 @@ TIPS:
         cursor = self.dlg.txt_mca_log.textCursor()
         cursor.movePosition(cursor.MoveOperation.End)
         self.dlg.txt_mca_log.setTextCursor(cursor)
+        QCoreApplication.processEvents()
 
     def update_mca_progress(self, value, maximum=100):
         """Update the MCA progress bar"""
@@ -16730,6 +17570,8 @@ TIPS:
 
         Phase 1.4.3: write to a unique staging GPKG, validate, then publish via
         atomic replace. Never deletes the previous valid GPKG before success.
+        On Windows lock of the stable filename, publishes an immutable unique
+        sibling and reloads/consumes that path instead.
         """
         if not self._layer_cpp_alive(layer):
             self.log_mca_message(f"  ERROR: Invalid layer provided for save/reload")
@@ -16740,6 +17582,14 @@ TIPS:
             if not output_filename:
                 output_filename = f"{layer_name.lower().replace(' ', '_')}_{uuid.uuid4().hex[:8]}.gpkg"
             output_path = self._normalize_path(os.path.join(output_dir, output_filename))
+            aoi_fp = None
+            is_final_aoi_target = (
+                os.path.basename(output_filename) == getattr(_rl, "FINAL_AOI_VALIDATED_FILENAME", "final_aoi_validated.gpkg")
+                or str(output_filename).startswith("final_aoi_validated")
+                or "final aoi" in (layer_name or "").lower()
+            )
+            if is_final_aoi_target:
+                aoi_fp = self._aoi_fingerprint_slug(layer)
 
             staging_dir = _rl.create_staging_directory(self.get_canonical_results_root(), kind="gpkg")
             staging_path = self._normalize_path(
@@ -16761,29 +17611,35 @@ TIPS:
                 _rl.safe_remove_tree(staging_dir, protected_paths=self._protected_manifest_paths())
                 return None
 
-            ok, err = self._publish_gpkg_to_path(staged, output_path, min_features=0)
-            if not ok:
+            self.log_mca_message(
+                "  GPKG publish: staging={} → destination={}".format(staged, output_path)
+            )
+            ok, err, published = self._publish_gpkg_to_path(
+                staged,
+                output_path,
+                min_features=0,
+                allow_immutable_fallback=True,
+                fingerprint=aoi_fp,
+            )
+            if not ok or not published:
                 self.log_mca_message(
                     "  ERROR: GPKG publication failed (previous file left unchanged): {}".format(err)
                 )
                 _rl.safe_remove_tree(staging_dir, protected_paths=self._protected_manifest_paths())
                 return None
 
+            output_path = self._normalize_path(published)
+
             try:
                 _rl.safe_remove_tree(staging_dir, protected_paths=self._protected_manifest_paths())
             except Exception as _be_exc:
-                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L16767")
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:save_and_reload_layer:staging_cleanup")
 
-            # After successful publish, refresh path-matched project layers (not before).
+            # After successful publish, refresh plugin-owned layers on the published path only.
             try:
-                for existing_layer in list(QgsProject.instance().mapLayers().values()):
-                    if not isinstance(existing_layer, QgsVectorLayer):
-                        continue
-                    src = self._layer_source_path(existing_layer)
-                    if src and os.path.normpath(src) == os.path.normpath(output_path):
-                        QgsProject.instance().removeMapLayer(existing_layer.id())
+                self._remove_plugin_owned_vector_layers_for_disk_path(output_path)
             except Exception as _be_exc:
-                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L16778")
+                _rl.best_effort_ignore(_be_exc, "wind_suitability.py:save_and_reload_layer:refresh_owned")
 
             display_name = layer_name
             if not hide_from_toc and layer_name in (
@@ -16797,6 +17653,8 @@ TIPS:
             if not reloaded_layer.isValid():
                 self.log_mca_message(f"  ERROR: Failed to reload layer from {output_path}")
                 return None
+
+            reloaded_layer.setCustomProperty("wind_site_select_owned", True)
             
             is_intermediate = hide_from_toc or any(
                 keyword in layer_name.lower()
@@ -16807,6 +17665,17 @@ TIPS:
                 reloaded_layer.setCustomProperty('wind_plugin_hidden', True)
                 reloaded_layer.setCustomProperty('wind_plugin_intermediate', True)
                 self.log_mca_message(f"  → Intermediate layer '{layer_name}' not added to Table of Contents")
+
+            if is_final_aoi_target:
+                rec_ok, rec_err = self._record_published_final_aoi(output_path, fingerprint=aoi_fp)
+                if not rec_ok:
+                    self.log_mca_message(
+                        "  WARNING: Published AOI path recorded in session but manifest update failed: {}".format(
+                            rec_err
+                        )
+                    )
+                else:
+                    self.log_mca_message("  ✓ Manifest final_aoi → {}".format(output_path))
             
             self.log_mca_message(f"  ✓ Layer saved and reloaded: {output_path}")
             return reloaded_layer
@@ -16869,6 +17738,10 @@ TIPS:
         source_crs = aoi_layer.crs()
         if not source_crs or not source_crs.isValid():
             return None, "AOI layer has an invalid CRS"
+
+        confirmed = self._metric_analysis_crs()
+        if confirmed is not None and confirmed.isValid():
+            return confirmed, None
 
         try:
             return get_analysis_crs_for_geometry(geom, source_crs), None
@@ -16949,10 +17822,8 @@ TIPS:
                 continue
             if not all(self._deviation_from_cardinal(a) <= 0.01 for a in angles):
                 continue
-            area = geom.area()
-            if area > best_area:
-                best_area = area
-                best_feat = feat
+            # First full interior square is enough for the alignment check.
+            return feat
 
         return best_feat or fallback_feat
 
@@ -17216,7 +18087,7 @@ TIPS:
                 self.log_mca_message(
                     f"→ Interpretation: Grid is axis-aligned in native CRS (max dev {grid_max_dev:.4f}°); "
                     f"AOI is rotated ~{aoi_max_dev:.2f}° from E/N axes. "
-                    "This is a real geometric difference (map-drawn rectangle reprojected to EPSG:3035)."
+                    "This is a real geometric difference (map-drawn rectangle reprojected to the analysis CRS)."
                 )
                 if project_crs.isValid() and grid_crs.isValid() and project_crs.authid() != grid_crs.authid():
                     self.log_mca_message(
@@ -17298,14 +18169,14 @@ TIPS:
             needs_reprojection = (
                 not current_crs.isValid()
                 or current_crs.isGeographic()
-                or current_crs.mapUnits() != QgsUnitTypes.DistanceMeters
+                or current_crs.mapUnits() != QgsUnitTypes.DistanceUnit.DistanceMeters
                 or current_authid != target_authid
             )
 
             if original_crs.isGeographic():
                 self.log_mca_message("  ⚠️ Geographic CRS detected (units: degrees)")
                 self.log_mca_message("  → Reprojecting to unified analysis CRS (units: meters)")
-            elif current_authid == target_authid and current_crs.mapUnits() == QgsUnitTypes.DistanceMeters:
+            elif current_authid == target_authid and current_crs.mapUnits() == QgsUnitTypes.DistanceUnit.DistanceMeters:
                 self.log_mca_message(f"  ✓ CRS already matches analysis CRS: {target_authid}")
             else:
                 self.log_mca_message(
@@ -17427,7 +18298,7 @@ TIPS:
             
             self.log_mca_message(f"  Extent: X=[{extent.xMinimum():.2f}, {extent.xMaximum():.2f}]")
             self.log_mca_message(f"          Y=[{extent.yMinimum():.2f}, {extent.yMaximum():.2f}]")
-            unit_name = "meters" if current_layer.crs().mapUnits() == QgsUnitTypes.DistanceMeters else "units"
+            unit_name = "meters" if current_layer.crs().mapUnits() == QgsUnitTypes.DistanceUnit.DistanceMeters else "units"
             self.log_mca_message(f"  Width: {width:.2f} {unit_name}")
             self.log_mca_message(f"  Height: {height:.2f} {unit_name}")
             
@@ -17531,9 +18402,13 @@ TIPS:
         if not aoi_layer or not aoi_layer.isValid():
             return None, "Invalid AOI layer for reference raster"
 
-        analysis_crs = QgsCoordinateReferenceSystem(PROJECT_CRS_METRIC)
-        if not analysis_crs.isValid():
-            return None, f"Invalid analysis CRS: {PROJECT_CRS_METRIC}"
+        analysis_crs = self._metric_analysis_crs()
+        if analysis_crs is None or not analysis_crs.isValid():
+            resolved, crs_error = self._resolve_analysis_crs_for_aoi_layer(aoi_layer)
+            if crs_error or resolved is None:
+                return None, crs_error or "Could not determine a metric analysis CRS."
+            analysis_crs = resolved
+            self.analysis_crs = resolved
         layer_for_grid = aoi_layer
         temp_reproj = None
         try:
@@ -17683,28 +18558,102 @@ TIPS:
             except Exception as _be_exc:
                 _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L17676")
 
+    def _estimate_mca_grid_cell_count(self, extent, grid_size):
+        """Upper estimate of fishnet cells from the AOI bounding box and cell size."""
+        try:
+            size = float(grid_size)
+        except (TypeError, ValueError):
+            return 0
+        if extent is None or extent.isEmpty() or size <= 0:
+            return 0
+        cols = int(math.ceil(float(extent.width()) / size))
+        rows = int(math.ceil(float(extent.height()) / size))
+        return max(0, cols) * max(0, rows)
+
+    def _assign_grid_ids_batch(self, layer):
+        """Write sequential grid_id values in one provider call. Returns (ok, count, missing)."""
+        if layer is None or not layer.isValid():
+            return False, 0, 0
+        idx = layer.fields().indexFromName("grid_id")
+        if idx < 0:
+            layer.dataProvider().addAttributes([QgsField("grid_id", QMetaType.Type.Int)])
+            layer.updateFields()
+            idx = layer.fields().indexFromName("grid_id")
+        if idx < 0:
+            return False, 0, 0
+        changes = {}
+        count = 0
+        for count, feature in enumerate(layer.getFeatures(), 1):
+            changes[feature.id()] = {idx: int(count)}
+            if count % 5000 == 0:
+                QCoreApplication.processEvents()
+        if changes and not layer.dataProvider().changeAttributeValues(changes):
+            return False, count, count
+        layer.updateFields()
+        missing = 0
+        verified = 0
+        for feature in layer.getFeatures():
+            if feature.attribute("grid_id") is None:
+                missing += 1
+            else:
+                verified += 1
+        return missing == 0 and verified == count, verified, missing
+
+    def _set_mca_busy(self, busy):
+        if not self.dlg:
+            return
+        for name in ("btn_generate_grid", "btn_run_mca"):
+            button = getattr(self.dlg, name, None)
+            if button is not None:
+                button.setEnabled(not busy)
+        QCoreApplication.processEvents()
+
+    def _set_map_layer_visible(self, layer, visible):
+        if layer is None:
+            return
+        try:
+            node = QgsProject.instance().layerTreeRoot().findLayer(layer.id())
+            if node is not None:
+                node.setItemVisibilityChecked(bool(visible))
+        except (RuntimeError, AttributeError) as exc:
+            _rl.best_effort_ignore(exc, "wind_suitability.py:_set_map_layer_visible")
+
+    def _show_mca_grid_ready(self, cell_count, area_km2, grid_size):
+        label = getattr(self.dlg, "lbl_grid_info", None) if self.dlg else None
+        if label is None:
+            return
+        label.setStyleSheet("QLabel { color: #1B7A3A; font-weight: 600; }")
+        label.setText(
+            self.tr(
+                "Grid ready: {0:,} cells, {1:.2f} km², {2} m.\n"
+                "The grid is stored for calculation and is not drawn on the map.\n"
+                "Next step: Run MCA Analysis."
+            ).format(int(cell_count), float(area_km2), int(grid_size))
+        )
+
     def generate_mca_grid(self):
+        self._set_mca_busy(True)
+        try:
+            return self._generate_mca_grid_body()
+        finally:
+            self._set_mca_busy(False)
+
+    def _generate_mca_grid_body(self):
         """
         Generate a regular fishnet grid covering AOI extent and clip to AOI boundary.
         
         Process:
         1. Get prospect polygon layer (AOI) from previous analysis steps
         2. Read grid cell size from spin_grid_size widget
-        3. Generate regular rectangular grid using native:creategrid
-        4. Clip grid to AOI boundary using native:clip
-        5. Add grid_id attribute to each grid cell
-        6. Calculate and display grid statistics in lbl_grid_info
-        7. Automatically add grid layer to map canvas
+        3. Estimate cell count and stop or confirm when the fishnet would be too large
+        4. Generate regular rectangular grid using native:creategrid
+        5. Clip grid to AOI boundary using native:clip
+        6. Add grid_id attribute to each grid cell
+        7. Store the grid for MCA without drawing every cell on the map
+        8. Show a ready status telling the user to run MCA next
         
         The grid serves as the analysis unit for MCA, with each cell representing
         a spatial unit that will be evaluated against all criteria.
-        
-        Grid statistics include:
-        - Number of grid cells
-        - AOI area (km²)
-        - Grid cell size (meters)
-        - Cell area (km²)
-        - Approximate resolution (km)
         """
         if not hasattr(self.dlg, 'spin_grid_size'):
             QMessageBox.warning(self.dlg, "Error", "Grid size spinbox not found.")
@@ -17783,6 +18732,44 @@ TIPS:
             )
             self.log_mca_message(f"ERROR: Invalid AOI extent")
             return
+
+        estimated_cells = self._estimate_mca_grid_cell_count(aoi_extent, grid_size)
+        self.log_mca_message(
+            "Estimated grid cells before clipping: {:,}".format(estimated_cells)
+        )
+        if estimated_cells > MCA_GRID_MAX_CELLS:
+            QMessageBox.warning(
+                self.dlg,
+                self.tr("Grid Too Large"),
+                self.tr(
+                    "This AOI and cell size would create about {0:,} grid cells.\n"
+                    "The limit is {1:,} cells so QGIS stays responsive.\n\n"
+                    "Increase the grid cell size and generate the grid again."
+                ).format(estimated_cells, MCA_GRID_MAX_CELLS),
+            )
+            self.log_mca_message(
+                "ERROR: Estimated grid cells {:,} exceed the limit {:,}.".format(
+                    estimated_cells, MCA_GRID_MAX_CELLS
+                )
+            )
+            return
+        if estimated_cells > MCA_GRID_WARN_CELLS:
+            yes = getattr(getattr(QMessageBox, "StandardButton", QMessageBox), "Yes", 1)
+            no = getattr(getattr(QMessageBox, "StandardButton", QMessageBox), "No", 0)
+            answer = QMessageBox.question(
+                self.dlg,
+                self.tr("Large Grid"),
+                self.tr(
+                    "This AOI and cell size would create about {0:,} grid cells.\n"
+                    "Generation and MCA can take several minutes.\n\n"
+                    "Continue?"
+                ).format(estimated_cells),
+                yes | no,
+                no,
+            )
+            if answer != yes:
+                self.log_mca_message("Grid generation cancelled.")
+                return
         
         if aoi_layer.featureCount() == 0:
             QMessageBox.critical(
@@ -17841,16 +18828,19 @@ TIPS:
             if temp_grid_layer.isValid():
                 # Add grid_id attribute
                 if temp_grid_layer.fields().indexFromName('grid_id') == -1:
-                    temp_grid_layer.dataProvider().addAttributes([QgsField('grid_id', QVariant.Int)])
+                    temp_grid_layer.dataProvider().addAttributes([QgsField('grid_id', QMetaType.Type.Int)])
                     temp_grid_layer.updateFields()
                 
-                # Populate grid_id
-                temp_grid_layer.startEditing()
-                for idx, feature in enumerate(temp_grid_layer.getFeatures(), 1):
-                    feature.setAttribute('grid_id', idx)
-                    temp_grid_layer.updateFeature(feature)
-                temp_grid_layer.commitChanges()
-                
+                ok_ids, id_count, id_missing = self._assign_grid_ids_batch(temp_grid_layer)
+                if not ok_ids:
+                    QMessageBox.critical(self.dlg, "Error", "Failed to assign grid_id values.")
+                    self.log_mca_message(
+                        "ERROR: grid_id assignment failed ({} written, {} missing).".format(
+                            id_count, id_missing
+                        )
+                    )
+                    return
+
                 # Save grid with grid_id
                 grid_with_id_path = os.path.join(temp_dir, f"mca_grid_with_id_{uuid.uuid4().hex[:8]}.gpkg")
                 processing.run("native:savefeatures", {
@@ -17884,35 +18874,38 @@ TIPS:
                 QMessageBox.critical(self.dlg, "Error", "Failed to reload clipped grid layer.")
                 self.log_mca_message("ERROR: Failed to reload grid layer.")
                 return
+            self._set_map_layer_visible(grid_layer, False)
             
             # Verify grid_id attribute exists after clipping
             grid_id_idx = grid_layer.fields().indexFromName('grid_id')
             if grid_id_idx == -1:
                 self.log_mca_message("WARNING: grid_id attribute missing after clipping - adding it now...")
-                grid_layer.dataProvider().addAttributes([QgsField('grid_id', QVariant.Int)])
+                grid_layer.dataProvider().addAttributes([QgsField('grid_id', QMetaType.Type.Int)])
                 grid_layer.updateFields()
                 grid_id_idx = grid_layer.fields().indexFromName('grid_id')
                 
-                # Populate grid_id
-                grid_layer.startEditing()
-                for idx, feature in enumerate(grid_layer.getFeatures(), 1):
-                    feature.setAttribute('grid_id', idx)
-                    grid_layer.updateFeature(feature)
-                grid_layer.commitChanges()
-                self.log_mca_message(f"✓ Added grid_id to {grid_layer.featureCount()} cells after clipping")
+                ok_ids, id_count, id_missing = self._assign_grid_ids_batch(grid_layer)
+                self.log_mca_message(
+                    "✓ Added grid_id to {} cells after clipping".format(id_count)
+                )
+                if not ok_ids:
+                    self.log_mca_message(
+                        "WARNING: {} cells are missing grid_id - this may cause MCA to fail".format(id_missing)
+                    )
             else:
                 self.log_mca_message(f"✓ grid_id attribute preserved after clipping (index: {grid_id_idx})")
-            
-            # Verify grid_id was set correctly
-            verify_count = 0
-            null_count = 0
-            for feature in grid_layer.getFeatures():
-                grid_id_val = feature.attribute('grid_id')
-                if grid_id_val is not None:
-                    verify_count += 1
-                else:
-                    null_count += 1
-            self.log_mca_message(f"✓ Verified: {verify_count} cells have grid_id, {null_count} cells missing grid_id")
+                id_missing = 0
+                id_count = 0
+                for feature in grid_layer.getFeatures():
+                    if feature.attribute("grid_id") is None:
+                        id_missing += 1
+                    else:
+                        id_count += 1
+                self.log_mca_message(
+                    "✓ Verified: {} cells have grid_id, {} cells missing grid_id".format(id_count, id_missing)
+                )
+            verify_count = id_count
+            null_count = id_missing
             
             if null_count > 0:
                 self.log_mca_message(f"  WARNING: {null_count} cells are missing grid_id - this may cause MCA to fail")
@@ -17923,17 +18916,25 @@ TIPS:
             grid_layer_saved = self.save_and_reload_layer(
                 grid_layer,
                 "MCA Analysis Grid",
-                "mca_analysis_grid.gpkg"
+                "mca_analysis_grid.gpkg",
+                hide_from_toc=True,
             )
-            
             if not grid_layer_saved:
                 QMessageBox.critical(self.dlg, "Error", "Failed to save grid layer to stable location.")
                 self.log_mca_message("ERROR: Failed to save grid layer.")
                 return
+            self._set_map_layer_visible(grid_layer_saved, False)
+            self._set_project_layers_visible_by_name(
+                ("MCA Analysis Grid", "MCA Grid (Clipped)"),
+                False,
+            )
             
             # Store stable grid layer
             self.mca_grid_layer = grid_layer_saved
-            self.log_mca_message(f"✓ Grid layer saved and stored: {grid_layer_saved.name()}")
+            self.log_mca_message(
+                "✓ Grid stored for MCA and kept off the map: {}".format(grid_layer_saved.name())
+            )
+            self._retire_previous_mca_results_for_new_grid(grid_layer_saved)
 
             try:
                 self._log_mca_grid_alignment_diagnostics(aoi_layer, grid_layer_saved)
@@ -17941,21 +18942,13 @@ TIPS:
                 self.log_mca_message(f"WARNING: Alignment diagnostics failed: {diag_err}")
 
             # Calculate grid statistics
-            grid_cell_count = grid_layer.featureCount()
+            grid_cell_count = grid_layer_saved.featureCount()
             cell_area_m2 = grid_size * grid_size
             cell_area_km2 = cell_area_m2 / 1000000
             total_grid_area_km2 = grid_cell_count * cell_area_km2
             resolution_km = grid_size / 1000
             
-            # Update grid info label
-            info_text = (
-                f"Grid Cells: {grid_cell_count:,}\n"
-                f"AOI Area: {area_km2:.2f} km²\n"
-                f"Grid Size: {grid_size} m\n"
-                f"Cell Area: {cell_area_km2:.4f} km²\n"
-                f"Resolution: ~{resolution_km:.2f} km"
-            )
-            self.dlg.lbl_grid_info.setText(info_text)
+            self._show_mca_grid_ready(grid_cell_count, area_km2, grid_size)
             
             self.log_mca_message("=" * 50)
             self.log_mca_message("GRID GENERATION COMPLETE")
@@ -17969,9 +18962,13 @@ TIPS:
             QMessageBox.information(
                 self.dlg,
                 "Grid Generated",
-                f"Successfully generated {grid_cell_count:,} grid cells.\n\n"
-                f"Grid size: {grid_size} m\n"
-                f"AOI area: {area_km2:.2f} km²"
+                self.tr(
+                    "Grid is ready: {0:,} cells.\n\n"
+                    "Grid size: {1} m\n"
+                    "AOI area: {2:.2f} km²\n\n"
+                    "The grid is not drawn on the map.\n"
+                    "Next step: Run MCA Analysis."
+                ).format(grid_cell_count, grid_size, area_km2),
             )
         
         except Exception as e:
@@ -18443,7 +19440,7 @@ TIPS:
                     # Add sample field
                     sample_field_name = 'sample_1'
                     if centroids_layer.fields().indexFromName(sample_field_name) == -1:
-                        centroids_layer.dataProvider().addAttributes([QgsField(sample_field_name, QVariant.Double)])
+                        centroids_layer.dataProvider().addAttributes([QgsField(sample_field_name, QMetaType.Type.Double)])
                         centroids_layer.updateFields()
                     
                     # Sample raster values at each point
@@ -18830,6 +19827,13 @@ TIPS:
         return True, ""
 
     def run_mca_calculation(self):
+        self._set_mca_busy(True)
+        try:
+            return self._run_mca_calculation_body()
+        finally:
+            self._set_mca_busy(False)
+
+    def _run_mca_calculation_body(self):
         """
         Run the complete Grid-based Multi-Criteria Analysis (MCA) calculation.
         
@@ -19010,54 +20014,55 @@ TIPS:
         # Add mca_score field if it doesn't exist
         new_fields = []
         if self.mca_grid_layer.fields().indexFromName('mca_score') == -1:
-            new_fields.append(QgsField('mca_score', QVariant.Double))
+            new_fields.append(QgsField('mca_score', QMetaType.Type.Double))
         if self.mca_grid_layer.fields().indexFromName('Suitable_Area_km2') == -1:
-            new_fields.append(QgsField('Suitable_Area_km2', QVariant.Double))
+            new_fields.append(QgsField('Suitable_Area_km2', QMetaType.Type.Double))
         if self.mca_grid_layer.fields().indexFromName('Suitable_Percentage') == -1:
-            new_fields.append(QgsField('Suitable_Percentage', QVariant.Double))
+            new_fields.append(QgsField('Suitable_Percentage', QMetaType.Type.Double))
         if new_fields:
             self.mca_grid_layer.dataProvider().addAttributes(new_fields)
             self.mca_grid_layer.updateFields()
         
         coverage = getattr(self, 'mca_grid_suitable_coverage', {}) or {}
-        # Update features
-        self.mca_grid_layer.startEditing()
         updated_count = 0
         missing_count = 0
-        
-        # Get grid_id field index
+
         grid_id_idx = self.mca_grid_layer.fields().indexFromName('grid_id')
         mca_score_idx = self.mca_grid_layer.fields().indexFromName('mca_score')
-        
-        if grid_id_idx == -1:
+        suitable_km2_idx = self.mca_grid_layer.fields().indexFromName('Suitable_Area_km2')
+        suitable_pct_idx = self.mca_grid_layer.fields().indexFromName('Suitable_Percentage')
+
+        if grid_id_idx == -1 or mca_score_idx == -1:
             QMessageBox.critical(self.dlg, "Error", "Grid layer is missing 'grid_id' attribute!")
-            self.mca_grid_layer.rollBack()
             return
-        
+
+        changes = {}
         for feature in self.mca_grid_layer.getFeatures():
             grid_id_attr = feature.attribute('grid_id')
-            
+
             if grid_id_attr is None:
                 missing_count += 1
                 continue
-            
-            # Convert to integer safely
+
             try:
                 grid_id = int(grid_id_attr)
             except (ValueError, TypeError):
                 self.log_mca_message(f"WARNING: Invalid grid_id in feature {feature.id()}: {grid_id_attr}")
                 missing_count += 1
                 continue
-            
+
             cov = coverage.get(grid_id, {})
             suitable_km2 = float(cov.get('suitable_area_km2', 0.0) or 0.0)
             suitable_pct = float(cov.get('suitable_percentage', 0.0) or 0.0)
-            feature.setAttribute('Suitable_Area_km2', suitable_km2)
-            feature.setAttribute('Suitable_Percentage', suitable_pct)
+            attrs = {}
+            if suitable_km2_idx >= 0:
+                attrs[suitable_km2_idx] = suitable_km2
+            if suitable_pct_idx >= 0:
+                attrs[suitable_pct_idx] = suitable_pct
 
             if suitable_pct <= 0:
-                feature.setAttribute('mca_score', float(MCA_NODATA))
-                self.mca_grid_layer.updateFeature(feature)
+                attrs[mca_score_idx] = float(MCA_NODATA)
+                changes[feature.id()] = attrs
                 missing_count += 1
                 continue
 
@@ -19066,16 +20071,19 @@ TIPS:
                 len(grid_criteria_seen.get(grid_id, set())) >= expected_criteria_count
             )
             if grid_id in grid_scores and has_complete_coverage:
-                feature.setAttribute('mca_score', grid_scores[grid_id])
-                self.mca_grid_layer.updateFeature(feature)
+                attrs[mca_score_idx] = grid_scores[grid_id]
+                changes[feature.id()] = attrs
                 updated_count += 1
             else:
-                # Missing one or more criteria for this cell -> mark NoData (not rank 0).
-                feature.setAttribute('mca_score', float(MCA_NODATA))
-                self.mca_grid_layer.updateFeature(feature)
+                attrs[mca_score_idx] = float(MCA_NODATA)
+                changes[feature.id()] = attrs
                 missing_count += 1
-        
-        self.mca_grid_layer.commitChanges()
+
+        if changes and not self.mca_grid_layer.dataProvider().changeAttributeValues(changes):
+            QMessageBox.critical(self.dlg, "Error", "Failed to write MCA scores to the grid.")
+            self.log_mca_message("ERROR: Batch write of MCA scores failed.")
+            return
+        self.mca_grid_layer.updateFields()
 
         try:
             self._log_mca_scoring_geometry_audit(
@@ -19106,6 +20114,7 @@ TIPS:
         else:
             # Update reference to saved layer
             self._register_mca_grid_layer(grid_with_scores)
+            self.mca_scores_are_current = True
             self.log_mca_message(f"✓ MCA scores applied to grid successfully")
             self.log_mca_message(f"Updated {updated_count} grid cells with MCA scores")
 
@@ -19152,16 +20161,10 @@ TIPS:
         else:
             self.log_mca_message("⚠ Warning: Symbology application had issues")
         
-        # Step 6: Generate MCA report table
+        # Step 6: Report is written later by Save MCA Results, not during calculation.
         self.log_mca_message("")
-        self.log_mca_message("Step 6: Generating MCA report table...")
+        self.log_mca_message("Step 6: MCA scores are ready. Use Save MCA Results to write the map and report.")
         self.update_mca_progress(95)
-        
-        report_path = self.generate_mca_report_table()
-        if report_path:
-            self.log_mca_message(f"✓ MCA report table exported to: {report_path}")
-        else:
-            self.log_mca_message("⚠ Warning: Report table generation skipped or failed")
         
         # Step 7: Primary map = scored grid ∩ Final Suitable Area; fishnet kept as debug layer.
         self.log_mca_message("")
@@ -19184,9 +20187,16 @@ TIPS:
         valid_scores = self._collect_valid_mca_scores(scored_for_viz)
         sym_min = min(valid_scores) if valid_scores else min_score
         sym_max = max(valid_scores) if valid_scores else max_score
+        if valid_scores:
+            self._store_mca_shared_class_breaks(sym_min, sym_max)
+            self.log_mca_message(
+                "  Shared MCA class range (fishnet scores): [{:.4f}, {:.4f}]".format(sym_min, sym_max)
+            )
 
         if not symbology_success:
-            symbology_success = self.apply_mca_symbology(scored_for_viz)
+            symbology_success = self.apply_mca_symbology(
+                scored_for_viz, min_score=sym_min, max_score=sym_max, use_shared_breaks=True
+            )
 
         suitability_layer, viz_err = self._create_mca_suitability_map_layer(
             scored_for_viz,
@@ -19218,9 +20228,21 @@ TIPS:
         else:
             self.log_mca_message("⚠ Could not reload {} from disk".format(MCA_GRID_SCORE_MAP_LAYER_NAME))
 
+        # Hide the un-scored analysis fishnet so it does not confuse the primary map.
+        self._set_project_layers_visible_by_name(
+            ("MCA Analysis Grid", "MCA Analysis Grid (Scored)"),
+            False,
+        )
+
         suitability_layer = self._load_mca_suitability_map_layer()
         if suitability_layer and self._layer_cpp_alive(suitability_layer):
-            if not self.apply_mca_symbology(suitability_layer):
+            if not self.apply_mca_symbology(
+                suitability_layer,
+                subtle_outlines=True,
+                min_score=sym_min,
+                max_score=sym_max,
+                use_shared_breaks=True,
+            ):
                 try:
                     if grid_layer and self._layer_cpp_alive(grid_layer) and grid_layer.renderer():
                         suitability_layer.setRenderer(grid_layer.renderer().clone())
@@ -19289,6 +20311,51 @@ TIPS:
             f"Debug layer: {MCA_GRID_SCORE_MAP_LAYER_NAME} (full fishnet, hidden in legend)."
         )
 
+    def _retire_previous_mca_results_for_new_grid(self, keep_layer=None):
+        """Drop previous MCA map products after a new analysis grid is stored."""
+        keep_id = keep_layer.id() if self._layer_cpp_alive(keep_layer) else None
+        prefixes = (
+            MCA_SUITABILITY_MAP_LAYER_NAME,
+            MCA_GRID_SCORE_MAP_LAYER_NAME,
+            MCA_CLIPPED_EXPORT_LAYER_NAME,
+            MCA_RASTER_EXPORT_LAYER_NAME,
+            "MCA Analysis Grid",
+            "MCA Ranked",
+        )
+        for layer in list(QgsProject.instance().mapLayers().values()):
+            if not self._layer_cpp_alive(layer):
+                continue
+            if keep_id and layer.id() == keep_id:
+                continue
+            name = layer.name() or ""
+            if any(name == prefix or name.startswith(prefix) for prefix in prefixes):
+                try:
+                    QgsProject.instance().removeMapLayer(layer.id())
+                except Exception as _be_exc:
+                    _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_retire_previous_mca_results_for_new_grid")
+        self.mca_data_matrix = []
+        self.mca_grid_suitable_coverage = {}
+        self._mca_final_suitable_union = None
+        self.mca_grid_scores_path = None
+        self.mca_suitability_map_path = None
+        self.mca_suitability_map_layer = None
+        self.mca_suitability_map_layer_id = None
+        self.mca_score_raster_export_path = None
+        self._mca_shared_class_min = None
+        self._mca_shared_class_max = None
+        self._mca_shared_class_breaks = None
+        self.mca_scores_are_current = False
+        if self._layer_cpp_alive(keep_layer):
+            self.mca_grid_layer = keep_layer
+            self.mca_grid_layer_id = keep_layer.id()
+        self._clear_stale_mca_layer_refs()
+        if self._layer_cpp_alive(keep_layer):
+            self.mca_grid_layer = keep_layer
+            self.mca_grid_layer_id = keep_layer.id()
+        self.log_mca_message(
+            "Previous MCA results were cleared. Run MCA Analysis again for this grid."
+        )
+
     def _remove_mca_map_layers_except(self, keep_layer_ids=None):
         """Remove MCA visualization layers from the project (optional keep one or more layer ids)."""
         keep = set()
@@ -19315,7 +20382,7 @@ TIPS:
             if isinstance(score, QVariant):
                 if score.isNull():
                     return None
-                score = score.toDouble()[0] if score.canConvert(QVariant.Double) else float(str(score))
+                score = score.toDouble()[0] if score.canConvert(QMetaType.Type.Double) else float(str(score))
             else:
                 score = float(score)
         except (ValueError, TypeError):
@@ -19348,7 +20415,85 @@ TIPS:
             upper = min_score + 1e-9
             return [min_score] + [upper] * class_count
         span = max_score - min_score
-        return [min_score + span * (i / class_count) for i in range(class_count + 1)]
+        return [min_score + span * (i / float(class_count)) for i in range(class_count + 1)]
+
+    def _store_mca_shared_class_breaks(self, min_score, max_score):
+        """Persist one shared equal-interval scheme from the scored fishnet population."""
+        try:
+            mn = float(min_score)
+            mx = float(max_score)
+        except (TypeError, ValueError):
+            return False
+        if not (np.isfinite(mn) and np.isfinite(mx)):
+            return False
+        self._mca_shared_class_min = mn
+        self._mca_shared_class_max = mx
+        self._mca_shared_class_breaks = self._mca_equal_interval_breaks(
+            mn, mx, len(MCA_SUITABILITY_CLASS_LABELS)
+        )
+        return True
+
+    def _get_mca_shared_class_breaks(self):
+        """
+        Return (min, max, breaks) for comparable MCA layers.
+
+        Prefer session breaks stored after Run MCA; otherwise derive from the current
+        scored fishnet so export symbology stays consistent across products.
+        """
+        if (
+            self._mca_shared_class_breaks
+            and self._mca_shared_class_min is not None
+            and self._mca_shared_class_max is not None
+        ):
+            return (
+                float(self._mca_shared_class_min),
+                float(self._mca_shared_class_max),
+                list(self._mca_shared_class_breaks),
+            )
+        layer = None
+        try:
+            layer = self._ensure_mca_grid_layer()
+        except Exception as _be_exc:
+            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_get_mca_shared_class_breaks:ensure")
+        scores = self._collect_valid_mca_scores(layer) if layer else []
+        if not scores:
+            return None, None, None
+        mn = float(min(scores))
+        mx = float(max(scores))
+        self._store_mca_shared_class_breaks(mn, mx)
+        return mn, mx, list(self._mca_shared_class_breaks)
+
+    def _log_mca_export_timing(self, stage, t0, **extra):
+        """Log elapsed seconds for one Save MCA Results stage (perf_counter based)."""
+        try:
+            elapsed = time.perf_counter() - float(t0)
+            bits = ["[MCA-EXPORT-PERF] {}: {:.3f}s".format(stage, elapsed)]
+            for key, val in extra.items():
+                if val is not None:
+                    bits.append("{}={}".format(key, val))
+            self.log_mca_message("  ".join(bits))
+        except Exception as _be_exc:
+            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_log_mca_export_timing")
+
+    def _set_project_layers_visible_by_name(self, names, visible):
+        """Show/hide project layers whose name equals or starts with any of ``names``."""
+        try:
+            from qgis.core import QgsLayerTreeLayer
+            root = QgsProject.instance().layerTreeRoot()
+            targets = [str(n).lower() for n in (names or []) if n]
+            if not targets:
+                return
+            for node in root.findLayers():
+                if not isinstance(node, QgsLayerTreeLayer):
+                    continue
+                lyr = node.layer()
+                if not lyr:
+                    continue
+                nm = (lyr.name() or "").lower()
+                if any(nm == t or nm.startswith(t) for t in targets):
+                    node.setItemVisibilityChecked(bool(visible))
+        except Exception as _be_exc:
+            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:_set_project_layers_visible_by_name")
 
     @staticmethod
     def _mca_suitability_category_for_score(score, min_score, max_score):
@@ -19423,14 +20568,14 @@ TIPS:
         if not staged:
             _rl.safe_remove_tree(staging_dir, protected_paths=self._protected_manifest_paths())
             return None
-        ok, err = self._publish_gpkg_to_path(staged, final_path, min_features=0)
+        ok, err, published = self._publish_gpkg_to_path(staged, final_path, min_features=0)
         _rl.safe_remove_tree(staging_dir, protected_paths=self._protected_manifest_paths())
-        if not ok:
+        if not ok or not published:
             self.log_mca_message(
                 "  Suitability map publication failed (previous file left unchanged): {}".format(err)
             )
             return None
-        return final_path
+        return published
 
     def _create_mca_suitability_map_layer(self, scored_grid_layer, min_score=None, max_score=None):
         """
@@ -19464,7 +20609,7 @@ TIPS:
         layer.startEditing()
         if layer.fields().indexFromName("Suitability_Category") == -1:
             layer.dataProvider().addAttributes([
-                QgsField("Suitability_Category", QVariant.String),
+                QgsField("Suitability_Category", QMetaType.Type.QString),
             ])
             layer.updateFields()
         cat_idx = layer.fields().indexFromName("Suitability_Category")
@@ -19484,7 +20629,17 @@ TIPS:
             layer.deleteFeature(fid)
         layer.commitChanges()
 
-        if not self.apply_mca_symbology(layer):
+        try:
+            layer.setCustomProperty("wind_site_select_owned", True)
+            layer.setAbstract(
+                "MCA analysis grid ∩ final suitable area. Irregular edges and fragment "
+                "boundaries inside former grid cells are expected where a cell is only "
+                "partly suitable."
+            )
+        except Exception as _be_exc:
+            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:suitability_map:meta")
+
+        if not self.apply_mca_symbology(layer, subtle_outlines=True):
             try:
                 if scored_grid_layer.renderer():
                     layer.setRenderer(scored_grid_layer.renderer().clone())
@@ -19501,15 +20656,26 @@ TIPS:
         self.mca_suitability_map_path = intersected_path
         return layer, None
 
-    def apply_mca_symbology(self, layer=None):
+    def apply_mca_symbology(
+        self,
+        layer=None,
+        subtle_outlines=False,
+        min_score=None,
+        max_score=None,
+        use_shared_breaks=True,
+        opaque_fill=True,
+    ):
         """
         Apply QgsGraduatedSymbolRenderer on mca_score with six suitability classes.
 
         Classes: Very Weak, Weak, Fair, Moderate, Good, Excellent (equal intervals).
-        One full grid cell = one class color; cell outlines remain visible.
+        One aggregate score per analysis-grid cell colors the whole (clipped) polygon.
 
-        Returns:
-            bool: True if symbology applied successfully, False otherwise
+        When use_shared_breaks is True, reuse the fishnet-derived session scheme so
+        Suitability Map, clipped export and raster export legends match.
+
+        For clipped exports (grid ∩ suitable area), pass subtle_outlines=True so
+        legitimate fragment boundaries are visible without dominating the map.
         """
         layer = layer or self.mca_grid_layer
         try:
@@ -19520,26 +20686,60 @@ TIPS:
                 self.log_mca_message("  ERROR: mca_score field not found")
                 return False
 
-            scores = self._collect_valid_mca_scores(layer)
-            if not scores:
-                self.log_mca_message("  ERROR: No valid MCA scores found for symbology")
-                return False
+            breaks = None
+            if use_shared_breaks and min_score is None and max_score is None:
+                mn, mx, br = self._get_mca_shared_class_breaks()
+                if br is not None:
+                    min_score, max_score, breaks = mn, mx, br
 
-            min_score = min(scores)
-            max_score = max(scores)
-            breaks = self._mca_equal_interval_breaks(min_score, max_score, len(MCA_SUITABILITY_CLASS_LABELS))
+            if breaks is None:
+                if min_score is None or max_score is None:
+                    scores = self._collect_valid_mca_scores(layer)
+                    if not scores:
+                        self.log_mca_message("  ERROR: No valid MCA scores found for symbology")
+                        return False
+                    if min_score is None:
+                        min_score = min(scores)
+                    if max_score is None:
+                        max_score = max(scores)
+                breaks = self._mca_equal_interval_breaks(
+                    min_score, max_score, len(MCA_SUITABILITY_CLASS_LABELS)
+                )
+                if use_shared_breaks:
+                    self._store_mca_shared_class_breaks(min_score, max_score)
+
             ranges = []
             class_count = len(MCA_SUITABILITY_CLASS_LABELS)
+            if subtle_outlines:
+                stroke_color = QColor(90, 90, 90, 110)
+                stroke_width = 0.04
+            else:
+                stroke_color = QColor(60, 60, 60, 140)
+                stroke_width = 0.08
 
             for i in range(class_count):
                 lower = breaks[i]
                 upper = breaks[i + 1] if i < class_count - 1 else max_score + 1e-9
                 range_symbol = QgsSymbol.defaultSymbol(layer.geometryType())
-                range_symbol.setColor(MCA_SUITABILITY_CLASS_COLORS[i])
+                fill = QColor(MCA_SUITABILITY_CLASS_COLORS[i])
+                if opaque_fill:
+                    fill.setAlpha(255)
+                range_symbol.setColor(fill)
+                try:
+                    range_symbol.setOpacity(1.0 if opaque_fill else range_symbol.opacity())
+                except Exception as _be_exc:
+                    _rl.best_effort_ignore(_be_exc, "wind_suitability.py:apply_mca_symbology:opacity")
                 stroke = range_symbol.symbolLayer(0)
                 if stroke:
-                    stroke.setStrokeColor(QColor(0, 0, 0))
-                    stroke.setStrokeWidth(0.1)
+                    stroke.setStrokeColor(stroke_color)
+                    stroke.setStrokeWidth(stroke_width)
+                    try:
+                        # Brush style solid so underlying suitability/grid does not show through.
+                        from qgis.PyQt.QtCore import Qt as _Qt
+                        if hasattr(stroke, "setBrushStyle"):
+                            stroke.setBrushStyle(_Qt.BrushStyle.SolidPattern)
+                    except Exception as _be_exc:
+                        _rl.best_effort_ignore(_be_exc, "wind_suitability.py:apply_mca_symbology:brush")
                 label = "{} ({:.4f} - {:.4f})".format(
                     MCA_SUITABILITY_CLASS_LABELS[i],
                     lower,
@@ -19702,7 +20902,8 @@ TIPS:
         """Unit / description row aligned with Summary sheet columns."""
         return {
             'Grid_ID': '— (fishnet cell identifier)',
-            'Polygon_Area_km2': 'km²',
+            'Suitable_Area_km2': 'km² of final suitable area inside the cell',
+            'Suitable_Percentage': '% of the cell that is suitable',
             'MCA_Score': 'unitless (0–1 weighted sum)',
             'Suitability_Category': '— (Very Weak … Excellent)',
             'Average_Wind_Speed': 'm/s',
@@ -19718,7 +20919,7 @@ TIPS:
         """Unit / description row aligned with Detailed sheet columns."""
         return {
             'Grid_ID': '— (fishnet cell identifier)',
-            'Polygon_Area_km2': 'km²',
+            'Polygon_Area_km2': 'km² of final suitable area inside the cell',
             'Criterion_Name': '— (weights-table layer name)',
             'Raw_Value': 'criterion units (m/s, m, °, W/m², m, or suitability 0–1)',
             'Normalized_Value': 'unitless (0–1 after min–max normalization)',
@@ -19757,49 +20958,15 @@ TIPS:
         rows.append(("Slope_Moderate_Threshold_deg", mod_s))
         rows.append(("Slope_Max_Threshold_deg", max_s))
 
-        rows.append(("Value_Conversion", "physical = pixel_raw * scale + offset"))
-        rows.append(("Wind_Density_Source", "weights_table_criterion_layer"))
-
-        wd_path = self._resolve_wind_density_raster_path()
-        rows.append(("Wind_Density_Raster_Path", wd_path or "N/A"))
-
-        norm_meta = getattr(self, "_mca_criterion_norm_meta", {}) or {}
         criteria = [c for c in self.extract_criteria_data() if c.get("include")]
         for idx, crit in enumerate(criteria, start=1):
             prefix = "Criterion_{}".format(idx)
-            name = crit.get("layer_name", "")
-            rows.append((prefix + "_Name", name))
+            rows.append((prefix + "_Name", crit.get("layer_name", "")))
             rows.append((prefix + "_Weight_pct", crit.get("weight")))
             rows.append((prefix + "_Role", crit.get("role")))
-            path = crit.get("layer_path")
-            if not path and crit.get("layer"):
-                path = self._file_path_from_raster_layer(crit.get("layer"))
-            rows.append((prefix + "_Raster_Path", path or "N/A"))
-            if crit.get("layer") and isinstance(crit.get("layer"), QgsRasterLayer):
-                crs = crit["layer"].crs()
-                rows.append((
-                    prefix + "_CRS",
-                    crs.authid() if crs.isValid() else "N/A",
-                ))
-            nm = norm_meta.get(name, {})
-            if nm:
-                rows.append((prefix + "_MCA_Norm_Min", nm.get("min")))
-                rows.append((prefix + "_MCA_Norm_Max", nm.get("max")))
-                rows.append((prefix + "_MCA_Norm_Range", nm.get("range")))
 
-        phys_sources = getattr(self, "_report_physical_sources", {}) or {}
-        for key, path in phys_sources.items():
-            rows.append(("Physical_Source_{}".format(key), path or "N/A"))
-
-        rows.append(("", ""))
-        rows.append(("Summary_Column_Units", "See Summary sheet row 2 (italic)"))
-        for col, unit in self._mca_report_summary_column_units().items():
-            rows.append(("Summary_{}".format(col), unit))
-        rows.append(("", ""))
-        rows.append(("Detailed_Column_Units", "See Detailed sheet row 2 (italic)"))
-        for col, unit in self._mca_report_detail_column_units().items():
-            rows.append(("Detailed_{}".format(col), unit))
-
+        rows.append(("Map_Product", "MCA Suitability Map = scored analysis grid clipped to final suitable area"))
+        rows.append(("Score_Meaning", "One MCA score per analysis-grid cell; higher is more suitable"))
         return rows
 
     def _export_mca_csv_reports_enabled(self):
@@ -19807,6 +20974,11 @@ TIPS:
         if hasattr(self.dlg, "chk_export_mca_csv"):
             return bool(self.dlg.chk_export_mca_csv.isChecked())
         return False
+
+    @staticmethod
+    def mca_export_any_option_selected(export_raster, export_polygons, export_csv):
+        """True when at least one Save MCA Results checkbox is selected."""
+        return bool(export_raster or export_polygons or export_csv)
 
     def _get_raster_value_distribution(self, raster_path, max_unique_sample=20):
         """
@@ -19990,7 +21162,7 @@ TIPS:
             meta["scale"] = float(prov.bandScale(1))
             meta["offset"] = float(prov.bandOffset(1))
             meta["nodata"] = prov.sourceNoDataValue(1)
-            stats = prov.bandStatistics(1, QgsRasterBandStats.All, layer.extent(), 0)
+            stats = prov.bandStatistics(1, QgsRasterBandStats.Stats.All, layer.extent(), 0)
             meta["band_min"] = float(stats.minimumValue)
             meta["band_max"] = float(stats.maximumValue)
             meta["band_mean"] = float(stats.mean)
@@ -20553,12 +21725,17 @@ TIPS:
         self._physical_metrics_cache = metrics
         return metrics
 
-    def generate_mca_report_table(self):
+    def generate_mca_report_table(self, output_dir=None, prompt_if_missing=True, force_csv=None, show_message=True):
         """
         Generate MCA reports: primary Excel workbook (Summary, Detailed, Metadata sheets).
-        Optional CSV sidecars when chk_export_mca_csv is checked.
+        Optional CSV sidecars when chk_export_mca_csv is checked (or force_csv=True).
 
         Physical values use physical = pixel_raw * scale + offset consistently with MCA extraction.
+
+        Args:
+            output_dir: Existing directory; when None and prompt_if_missing, ask the user.
+            prompt_if_missing: If True and output_dir is empty, open a folder dialog.
+            force_csv: Override checkbox; True/False force CSV on/off, None = use checkbox.
 
         Returns:
             str or None: Path to mca_report.xlsx (or summary CSV if Excel failed and CSV enabled)
@@ -20567,18 +21744,20 @@ TIPS:
             if not self.mca_data_matrix or not self.mca_grid_layer:
                 self.log_mca_message("  ERROR: No MCA data matrix or grid layer available")
                 return None
-            
-            # Ask user for output directory
-            output_dir = QFileDialog.getExistingDirectory(
-                self.dlg,
-                "Select Output Directory for MCA Report",
-                ""
-            )
-            
+
             if not output_dir:
-                self.log_mca_message("  Report generation cancelled by user")
-                return None
-            
+                if not prompt_if_missing:
+                    self.log_mca_message("  ERROR: Report output directory was not provided")
+                    return None
+                output_dir = QFileDialog.getExistingDirectory(
+                    self.dlg,
+                    "Select Output Directory for MCA Report",
+                    ""
+                )
+                if not output_dir:
+                    self.log_mca_message("  Report generation cancelled by user")
+                    return None
+
             self.log_mca_message("Generating comprehensive MCA report...")
             
             # Calculate final MCA scores per grid cell
@@ -20604,20 +21783,34 @@ TIPS:
                 grid_scores[grid_id] += weighted_score
                 grid_criteria[grid_id][criterion_name] = raw_value
             
-            # Calculate polygon areas for each grid cell
-            distance_area = QgsDistanceArea()
-            distance_area.setSourceCrs(self.mca_grid_layer.crs(), QgsProject.instance().transformContext())
-            distance_area.setEllipsoid(self.mca_grid_layer.crs().ellipsoidAcronym())
-            
+            coverage = getattr(self, "mca_grid_suitable_coverage", {}) or {}
             grid_areas = {}
+            grid_suitable = {}
             for feature in self.mca_grid_layer.getFeatures():
-                grid_id = feature.attribute('grid_id')
-                if grid_id is not None:
-                    geom = feature.geometry()
-                    if geom:
-                        area_m2 = distance_area.measureArea(geom)
-                        area_km2 = area_m2 / 1000000.0
-                        grid_areas[grid_id] = area_km2
+                grid_id = feature.attribute("grid_id")
+                if grid_id is None:
+                    continue
+                try:
+                    grid_id = int(grid_id)
+                except (TypeError, ValueError):
+                    continue
+                cov = coverage.get(grid_id, {})
+                suitable_km2 = feature.attribute("Suitable_Area_km2")
+                suitable_pct = feature.attribute("Suitable_Percentage")
+                if suitable_km2 is None:
+                    suitable_km2 = cov.get("suitable_area_km2", 0.0)
+                if suitable_pct is None:
+                    suitable_pct = cov.get("suitable_percentage", 0.0)
+                try:
+                    suitable_km2 = float(suitable_km2)
+                except (TypeError, ValueError):
+                    suitable_km2 = float(cov.get("suitable_area_km2", 0.0) or 0.0)
+                try:
+                    suitable_pct = float(suitable_pct)
+                except (TypeError, ValueError):
+                    suitable_pct = float(cov.get("suitable_percentage", 0.0) or 0.0)
+                grid_suitable[grid_id] = (suitable_km2, suitable_pct)
+                grid_areas[grid_id] = suitable_km2
             
             # Determine suitability category based on MCA score
             def get_suitability_category(score, min_score, max_score):
@@ -20679,9 +21872,11 @@ TIPS:
                     ):
                         nearest_port = crit_value
                 
+                suitable_km2, suitable_pct = grid_suitable.get(grid_id, (area_km2, 0.0))
                 summary_row = {
                     'Grid_ID': grid_id,
-                    'Polygon_Area_km2': _fmt_num(area_km2, 4),
+                    'Suitable_Area_km2': _fmt_num(suitable_km2, 4),
+                    'Suitable_Percentage': _fmt_num(suitable_pct, 2),
                     'MCA_Score': _fmt_num(final_score, 6),
                     'Suitability_Category': category,
                     'Average_Wind_Speed': _fmt_num(avg_wind_speed, 2) if avg_wind_speed is not None else "N/A",
@@ -20738,7 +21933,7 @@ TIPS:
                 
                 detailed_row = {
                     'Grid_ID': grid_id,
-                    'Polygon_Area_km2': _fmt_num(area_km2, 4),
+                    'Polygon_Area_km2': _fmt_num(grid_suitable.get(grid_id, (area_km2, 0.0))[0], 4),
                     'Criterion_Name': record.get('criterion_name', ''),
                     'Raw_Value': _fmt_num(record.get('raw_value', 0.0), 4),
                     'Normalized_Value': _fmt_num(record.get('normalized_score', 0.0), 6),
@@ -20778,7 +21973,7 @@ TIPS:
                 ws_summary = wb.active
                 ws_summary.title = "Summary"
 
-                summary_headers = ['Grid_ID', 'Polygon_Area_km2', 'MCA_Score', 'Suitability_Category',
+                summary_headers = ['Grid_ID', 'Suitable_Area_km2', 'Suitable_Percentage', 'MCA_Score', 'Suitability_Category',
                                    'Average_Wind_Speed', 'Average_Bathymetry_Height', 'Average_Slope',
                                    'Average_Wind_Density', 'Nearest_Distance_Power_Lines',
                                    'Nearest_Distance_Roads', 'Nearest_Distance_Ports']
@@ -20869,7 +22064,10 @@ TIPS:
                 self.log_mca_message(f"  ⚠ Excel export failed (previous file left unchanged if any): {xlsx_err}")
             
             import csv
-            export_csv = self._export_mca_csv_reports_enabled()
+            if force_csv is None:
+                export_csv = self._export_mca_csv_reports_enabled()
+            else:
+                export_csv = bool(force_csv)
 
             if export_csv:
                 try:
@@ -20877,7 +22075,7 @@ TIPS:
                     detailed_staging = os.path.join(export_staging, "mca_report_detailed.csv")
                     summary_final = os.path.join(output_dir, "mca_report_summary.csv")
                     detailed_final = os.path.join(output_dir, "mca_report_detailed.csv")
-                    fieldnames_s = ['Grid_ID', 'Polygon_Area_km2', 'MCA_Score', 'Suitability_Category',
+                    fieldnames_s = ['Grid_ID', 'Suitable_Area_km2', 'Suitable_Percentage', 'MCA_Score', 'Suitability_Category',
                                 'Average_Wind_Speed', 'Average_Bathymetry_Height', 'Average_Slope',
                                 'Average_Wind_Density', 'Nearest_Distance_Power_Lines',
                                 'Nearest_Distance_Roads', 'Nearest_Distance_Ports']
@@ -20890,7 +22088,8 @@ TIPS:
                         for row in summary_data:
                             writer.writerow({
                                 'Grid_ID': str(row['Grid_ID']),
-                                'Polygon_Area_km2': row['Polygon_Area_km2'] if row['Polygon_Area_km2'] != '0.0000' else 'N/A',
+                                'Suitable_Area_km2': row['Suitable_Area_km2'] if row['Suitable_Area_km2'] != '0.0000' else 'N/A',
+                                'Suitable_Percentage': row['Suitable_Percentage'],
                                 'MCA_Score': row['MCA_Score'],
                                 'Suitability_Category': row['Suitability_Category'],
                                 'Average_Wind_Speed': row['Average_Wind_Speed'],
@@ -20924,7 +22123,7 @@ TIPS:
                     # Validate headers then publish
                     with open(summary_staging, 'r', encoding='utf-8') as fh:
                         header = next(csv.reader(fh, delimiter=';'))
-                    if header[:4] != ['Grid_ID', 'Polygon_Area_km2', 'MCA_Score', 'Suitability_Category']:
+                    if header[:5] != ['Grid_ID', 'Suitable_Area_km2', 'Suitable_Percentage', 'MCA_Score', 'Suitability_Category']:
                         raise RuntimeError("Unexpected summary CSV header")
                     ok1, e1 = _rl.publish_file_atomic(summary_staging, summary_final)
                     ok2, e2 = _rl.publish_file_atomic(detailed_staging, detailed_final)
@@ -20938,7 +22137,7 @@ TIPS:
                     csv_err = str(csv_exc)
                     self.log_mca_message("  ⚠ CSV export failed (XLSX may still be OK): {}".format(csv_err))
             else:
-                self.log_mca_message("  CSV exports skipped (enable 'Also export MCA CSV reports' to write CSV files)")
+                self.log_mca_message("  CSV exports skipped (enable 'Export MCA CSV reports (optional)' to write CSV files)")
 
             try:
                 _rl.safe_remove_tree(export_staging, protected_paths=self._protected_manifest_paths())
@@ -20966,10 +22165,11 @@ TIPS:
                 else:
                     msg_lines.append("")
                     msg_lines.append("CSV export failed separately: {}".format(csv_err or "unknown error"))
-            if xlsx_written or csv_ok:
-                QMessageBox.information(self.dlg, "Report Generated", "\n".join(msg_lines))
-            else:
-                QMessageBox.warning(self.dlg, "Report Failed", "\n".join(msg_lines))
+            if show_message:
+                if xlsx_written or csv_ok:
+                    QMessageBox.information(self.dlg, "Report Generated", "\n".join(msg_lines))
+                else:
+                    QMessageBox.warning(self.dlg, "Report Failed", "\n".join(msg_lines))
 
             if xlsx_written:
                 return xlsx_path
@@ -21031,7 +22231,11 @@ TIPS:
         distance_area.setEllipsoid(self.mca_grid_layer.crs().ellipsoidAcronym())
 
         cell_areas_m2 = {}
+        processed = 0
         for feature in self.mca_grid_layer.getFeatures():
+            processed += 1
+            if processed % 2000 == 0:
+                QCoreApplication.processEvents()
             grid_id = feature.attribute("grid_id")
             if grid_id is None:
                 continue
@@ -21066,7 +22270,11 @@ TIPS:
             if not intersect_layer.isValid():
                 return None, "Failed to load grid ∩ suitable intersection layer."
 
+            processed = 0
             for feature in intersect_layer.getFeatures():
+                processed += 1
+                if processed % 2000 == 0:
+                    QCoreApplication.processEvents()
                 grid_id = feature.attribute("grid_id")
                 if grid_id is None:
                     continue
@@ -21492,14 +22700,24 @@ TIPS:
 
     def save_mca_results(self):
         """
-        Optional MCA export products (user must click Save MCA Results).
+        Save the user-facing MCA products (user must click Save MCA Results).
 
-        - chk_export_ranked_polygons: grid ∩ final suitable area (irregular cell edges)
-          saved as "MCA Score clipped to Suitable Areas" — not the primary map view.
-        - chk_export_ranked_grid: full-grid MCA raster at master reference resolution.
+        Always writes:
+        - MCA Suitability Map GeoPackage (scored grid clipped to final suitable area)
+        - mca_report.xlsx (Summary, Detailed, Metadata)
 
-        Run MCA shows "MCA Suitability Map" (primary) and hides "MCA Grid Score Map" (debug fishnet).
+        Optional CSV copies are written only when the CSV checkbox is checked.
+        The full-cell MCA score raster is not exported, because it paints whole
+        analysis cells and does not match the suitable-area map.
         """
+        if not getattr(self, "mca_scores_are_current", True):
+            QMessageBox.warning(
+                self.dlg,
+                "No Results",
+                "This grid does not have MCA scores yet.\n\n"
+                "Run MCA Analysis, then save the results."
+            )
+            return
         if not self._ensure_mca_grid_layer():
             QMessageBox.warning(
                 self.dlg,
@@ -21518,23 +22736,10 @@ TIPS:
             )
             return
         
-        # Get export options
+        # User-facing save always writes the suitability map and the Excel report.
         export_raster = False
-        export_polygons = False
-        
-        if hasattr(self.dlg, 'chk_export_ranked_grid'):
-            export_raster = self.dlg.chk_export_ranked_grid.isChecked()
-        
-        if hasattr(self.dlg, 'chk_export_ranked_polygons'):
-            export_polygons = self.dlg.chk_export_ranked_polygons.isChecked()
-        
-        if not export_raster and not export_polygons:
-            QMessageBox.information(
-                self.dlg,
-                "No Export Options",
-                "Please select at least one export option (Raster or Polygons)."
-            )
-            return
+        export_polygons = True
+        export_csv = self._export_mca_csv_reports_enabled()
         
         # Ask for output directory
         output_dir = QFileDialog.getExistingDirectory(
@@ -21545,24 +22750,95 @@ TIPS:
         
         if not output_dir:
             return
+
+        export_summary_paths = []
         
         try:
+            t_csv = time.perf_counter()
+            self.log_mca_message("Writing MCA report to: {}".format(output_dir))
+            report_path = self.generate_mca_report_table(
+                output_dir=output_dir,
+                prompt_if_missing=False,
+                force_csv=export_csv,
+                show_message=False,
+            )
+            summary_csv = self._normalize_path(os.path.join(output_dir, "mca_report_summary.csv"))
+            detailed_csv = self._normalize_path(os.path.join(output_dir, "mca_report_detailed.csv"))
+            xlsx_path = self._normalize_path(os.path.join(output_dir, "mca_report.xlsx"))
+            created = []
+            for p in (summary_csv, detailed_csv, xlsx_path, report_path):
+                if p and os.path.isfile(p) and p not in created:
+                    created.append(p)
+                    export_summary_paths.append(p)
+            if created:
+                self.log_mca_message("✓ MCA report files:")
+                for p in created:
+                    self.log_mca_message("  → {}".format(p))
+            else:
+                QMessageBox.warning(
+                    self.dlg,
+                    "Report Failed",
+                    "Could not create the MCA Excel report.\n"
+                    "Ensure MCA analysis completed successfully and try again.",
+                )
+            self._log_mca_export_timing("csv_report_export", t_csv)
+
             if export_polygons:
+                t_poly = time.perf_counter()
                 clipped_final = self._normalize_path(
-                    os.path.join(output_dir, "mca_score_clipped_to_suitable_areas.gpkg")
+                    os.path.join(output_dir, "mca_suitability_map.gpkg")
                 )
                 staging_dir = _rl.create_staging_directory(self.get_canonical_results_root(), kind="mca_export")
                 clipped_staging = self._normalize_path(
                     os.path.join(staging_dir, "mca_score_clipped_to_suitable_areas.gpkg")
                 )
-                # Write only to staging — never delete the previous valid export first.
-                intersected = self._intersect_mca_grid_with_final_prospect(clipped_staging)
                 polygon_output = None
                 polygon_layer = None
+                reuse_note = None
+
+                # Prefer the already-built Suitability Map (same lineage: scored grid ∩ final suitable).
+                # Avoids a second expensive intersection when the current-run product exists.
+                source_suit = None
+                try:
+                    source_suit = self._mca_suitability_map_disk_path()
+                except Exception as _be_exc:
+                    _rl.best_effort_ignore(_be_exc, "wind_suitability.py:export_polygons:suit_path")
+                if source_suit and os.path.isfile(source_suit):
+                    try:
+                        shutil.copy2(source_suit, clipped_staging)
+                        if os.path.isfile(clipped_staging) and os.path.getsize(clipped_staging) > 0:
+                            reuse_note = "reused {}".format(MCA_SUITABILITY_MAP_FILENAME)
+                            self.log_mca_message(
+                                "  Polygon export: reusing current-run {} (no re-intersection).".format(
+                                    MCA_SUITABILITY_MAP_FILENAME
+                                )
+                            )
+                    except Exception as copy_exc:
+                        self.log_mca_message(
+                            "  Could not reuse suitability map ({}); intersecting again.".format(copy_exc)
+                        )
+                        clipped_staging = self._normalize_path(
+                            os.path.join(staging_dir, "mca_score_clipped_to_suitable_areas.gpkg")
+                        )
+
+                intersected = clipped_staging if (
+                    reuse_note and os.path.isfile(clipped_staging)
+                ) else None
+                if not intersected:
+                    # Same overlay contract as Suitability Map (final suitable), not prospect fallback.
+                    scored = self._ensure_mca_grid_layer()
+                    if scored and scored.isValid():
+                        intersected = self._intersect_scored_grid_with_final_suitable_area(
+                            scored, clipped_staging
+                        )
+                    if not intersected:
+                        intersected = self._intersect_mca_grid_with_final_prospect(clipped_staging)
 
                 if intersected and os.path.exists(intersected):
-                    ok_p, err_p = self._publish_gpkg_to_path(intersected, clipped_final, min_features=0)
-                    if not ok_p:
+                    ok_p, err_p, published_poly = self._publish_gpkg_to_path(
+                        intersected, clipped_final, min_features=0
+                    )
+                    if not ok_p or not published_poly:
                         QMessageBox.warning(
                             self.dlg,
                             "Export Failed",
@@ -21570,58 +22846,43 @@ TIPS:
                         )
                         _rl.safe_remove_tree(staging_dir, protected_paths=self._protected_manifest_paths())
                     else:
-                        polygon_output = clipped_final
-                        try:
-                            self._remove_vector_layers_for_disk_path(polygon_output)
-                        except Exception as _be_exc:
-                            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L21566")
-                        polygon_layer = QgsVectorLayer(
-                            polygon_output,
-                            self._unique_map_layer_name(MCA_CLIPPED_EXPORT_LAYER_NAME),
-                            "ogr",
-                        )
+                        polygon_output = published_poly
+                        export_summary_paths.append(polygon_output)
+                        polygon_layer = QgsVectorLayer(polygon_output, MCA_SUITABILITY_MAP_LAYER_NAME, "ogr")
                         if polygon_layer.isValid():
-                            self.apply_mca_symbology(polygon_layer)
-                            QgsProject.instance().addMapLayer(polygon_layer)
                             self.log_mca_message(
-                                "✓ Optional export: {} (grid ∩ final suitable area)".format(
-                                    MCA_CLIPPED_EXPORT_LAYER_NAME
-                                )
-                            )
-                            QMessageBox.information(
-                                self.dlg,
-                                "Export Successful",
-                                "Optional clipped polygon layer exported:\n{}\n\n"
-                                "Cells are clipped to the final suitable area (irregular edges).\n"
-                                "For one color per full grid cell, use '{}' on the map.".format(
-                                    polygon_output,
-                                    MCA_GRID_SCORE_MAP_LAYER_NAME,
-                                ),
+                                "✓ Saved MCA Suitability Map: {}".format(polygon_output)
                             )
                         else:
                             polygon_layer = None
                         _rl.safe_remove_tree(staging_dir, protected_paths=self._protected_manifest_paths())
+
+                self._log_mca_export_timing(
+                    "polygon_export",
+                    t_poly,
+                    reused=bool(reuse_note),
+                    features=(polygon_layer.featureCount() if polygon_layer and polygon_layer.isValid() else None),
+                )
 
                 if not polygon_layer or not polygon_layer.isValid():
                     QMessageBox.warning(
                         self.dlg,
                         "Export Unavailable",
                         "Could not export '{}'.\n\n"
-                        "Run Spatial Filters first so spatial_final_polygons.gpkg exists, "
-                        "then export again.\n\n"
-                        "The primary MCA result '{}' remains the full fishnet on the map.".format(
+                        "Run Spatial Filters and MCA first so the Suitability Map / "
+                        "spatial_final_polygons.gpkg exist, then export again.".format(
                             MCA_CLIPPED_EXPORT_LAYER_NAME,
-                            MCA_GRID_SCORE_MAP_LAYER_NAME,
                         ),
                     )
             
             if export_raster:
+                t_ras = time.perf_counter()
                 raster_output = self._normalize_path(os.path.join(output_dir, "mca_score_raster.tif"))
+                raster_staging_dir = _rl.create_staging_directory(
+                    self.get_canonical_results_root(), kind="mca_raster"
+                )
                 raster_staging = self._normalize_path(
-                    os.path.join(
-                        _rl.create_staging_directory(self.get_canonical_results_root(), kind="mca_raster"),
-                        "mca_score_raster.tif",
-                    )
+                    os.path.join(raster_staging_dir, "mca_score_raster.tif")
                 )
                 rasterize_input = self.mca_grid_layer
 
@@ -21647,7 +22908,8 @@ TIPS:
                 grid_h = int(ref_info["height"])
 
                 self.log_mca_message(
-                    "Optional raster export: rasterizing full MCA grid (not clipped to suitable areas)."
+                    "Optional raster export: burn fishnet mca_score onto master grid "
+                    "(continuous GeoTIFF; one score per analysis cell painted across its pixels)."
                 )
 
                 # Pixel-sized output: QGIS uses -ts. Do not add -tap in EXTRA (GDAL requires -tr with -tap; -ts is not -tr).
@@ -21717,10 +22979,20 @@ TIPS:
                     except Exception as _be_exc:
                         _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L21707")
 
-                    ok_pub, err_pub = self._publish_raster_to_path(
-                        staged_raster, raster_output, reference_path=None, byte_suitability=False
+                    run_fp = (
+                        self._current_mca_run_id
+                        or (self._active_run_dirs or {}).get("run_id")
+                        or uuid.uuid4().hex[:8]
                     )
-                    if not ok_pub:
+                    ok_pub, err_pub, published_raster = self._publish_raster_to_path(
+                        staged_raster,
+                        raster_output,
+                        reference_path=None,
+                        byte_suitability=False,
+                        allow_immutable_fallback=True,
+                        fingerprint=str(run_fp).replace(":", "")[:24],
+                    )
+                    if not ok_pub or not published_raster:
                         QMessageBox.warning(
                             self.dlg,
                             "Export Failed",
@@ -21728,144 +23000,125 @@ TIPS:
                         )
                         return
 
+                    raster_output = self._normalize_path(published_raster)
+                    self.mca_score_raster_export_path = raster_output
+                    try:
+                        self._record_published_mca_score_raster(raster_output)
+                    except Exception as _be_exc:
+                        _rl.best_effort_ignore(_be_exc, "wind_suitability.py:export_raster:manifest")
+
+                    export_summary_paths.append(raster_output)
                     # Load and add raster layer to map canvas (after successful publish)
-                    self._remove_raster_layers_for_disk_path(raster_output)
+                    self._remove_plugin_owned_raster_layers_for_disk_path(raster_output)
                     raster_layer = QgsRasterLayer(
                         raster_output, self._unique_map_layer_name(MCA_RASTER_EXPORT_LAYER_NAME)
                     )
                     if raster_layer.isValid():
-                        # Keep NoData out of visual/stats range explicitly.
                         try:
-                            raster_layer.dataProvider().setUserNoDataValue(1, [QgsRasterRange(float(MCA_NODATA), float(MCA_NODATA))])
+                            raster_layer.dataProvider().setUserNoDataValue(
+                                1, [QgsRasterRange(float(MCA_NODATA), float(MCA_NODATA))]
+                            )
                         except Exception as _be_exc:
-                            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:L21730")
-                        # Force statistics calculation if not already computed
-                        provider = raster_layer.dataProvider()
-                        provider.setEditable(False)  # Ensure provider is not in edit mode
+                            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:export_raster:nodata")
 
-                        # Calculate min/max from valid ranked pixels only (exclude MCA_NODATA).
-                        min_val = None
-                        max_val = None
-                        valid_count = 0
-                        if _GDAL_AVAILABLE and _NUMPY_AVAILABLE:
-                            try:
-                                ds_rank = gdal.Open(raster_output, gdal.GA_ReadOnly)
-                                if ds_rank:
-                                    b = ds_rank.GetRasterBand(1)
-                                    arr = b.ReadAsArray()
-                                    ndv = b.GetNoDataValue()
-                                    ds_rank = None
-                                    if arr is not None:
-                                        a = np.asarray(arr, dtype=np.float64)
-                                        valid = np.isfinite(a)
-                                        if ndv is not None:
-                                            valid = valid & ~np.isclose(a, float(ndv), rtol=0.0, atol=1e-8)
-                                        vals = a[valid]
-                                        if vals.size > 0:
-                                            min_val = float(np.min(vals))
-                                            max_val = float(np.max(vals))
-                                            valid_count = int(vals.size)
-                            except Exception:
-                                min_val = None
-                                max_val = None
-                                valid_count = 0
-
-                        if min_val is None or max_val is None:
-                            extent = raster_layer.extent()
-                            stats = provider.bandStatistics(1, QgsRasterBandStats.All, extent, 0)
-                            if stats.minimumValue == stats.maximumValue == 0 and stats.elementCount == 0:
-                                provider.computeStatistics(1, QgsRasterBandStats.All, extent, 0)
-                                stats = provider.bandStatistics(1, QgsRasterBandStats.All, extent, 0)
+                        # Prefer shared fishnet class breaks so legends match vector products.
+                        # Raster pixel min/max can differ slightly (full-cell burn vs clipped fragments).
+                        shared_min, shared_max, shared_breaks = self._get_mca_shared_class_breaks()
+                        min_val = shared_min
+                        max_val = shared_max
+                        breaks = list(shared_breaks) if shared_breaks else None
+                        if breaks is None:
+                            provider = raster_layer.dataProvider()
+                            extent_r = raster_layer.extent()
+                            stats = provider.bandStatistics(1, QgsRasterBandStats.Stats.Min | QgsRasterBandStats.Stats.Max, extent_r, 0)
                             min_val = stats.minimumValue
                             max_val = stats.maximumValue
-                            valid_count = int(stats.elementCount or 0)
-                        
-                        self.log_mca_message(f"  Raster value range (valid cells): {min_val:.4f} to {max_val:.4f}")
-                        self.log_mca_message(f"  Raster valid element count: {valid_count}")
-                        
-                        # Calculate break points for 6 categories
-                        range_val = max_val - min_val
-                        breaks = [min_val, min_val, min_val, min_val, min_val, min_val, max_val]  # Default values
-                        
-                        if range_val > 0:
-                            breaks = [
-                                min_val,  # Very Weak (lower bound)
-                                min_val + range_val * 0.167,  # Weak
-                                min_val + range_val * 0.333,  # Fair
-                                min_val + range_val * 0.5,    # Moderate
-                                min_val + range_val * 0.667,  # Good
-                                min_val + range_val * 0.833,  # Very Good
-                                max_val   # Excellent (upper bound)
-                            ]
-                            
-                            # Apply categorized color ramp for 6 classes based on value ranges
+                            breaks = self._mca_equal_interval_breaks(
+                                min_val, max_val, len(MCA_SUITABILITY_CLASS_LABELS)
+                            )
+                            self.log_mca_message(
+                                "  Raster legend falls back to GeoTIFF stats [{:.4f}, {:.4f}]".format(
+                                    min_val, max_val
+                                )
+                            )
+                        else:
+                            self.log_mca_message(
+                                "  Raster legend uses shared fishnet class range [{:.4f}, {:.4f}]".format(
+                                    min_val, max_val
+                                )
+                            )
+
+                        range_val = (max_val - min_val) if (min_val is not None and max_val is not None) else 0.0
+                        if breaks and range_val >= 0:
                             try:
                                 shader = QgsRasterShader()
                                 color_ramp = QgsColorRampShader()
-                                color_ramp.setColorRampType(QgsColorRampShader.Discrete)
-                                
-                                # For Discrete mode, each ColorRampItem represents a value threshold
-                                # We need to create items for the upper bounds of each category
-                                color_ramp_items = [
-                                    QgsColorRampShader.ColorRampItem(breaks[1], QColor(139, 0, 0), f"Very Weak ({breaks[0]:.4f} - {breaks[1]:.4f})"),
-                                    QgsColorRampShader.ColorRampItem(breaks[2], QColor(255, 140, 0), f"Weak ({breaks[1]:.4f} - {breaks[2]:.4f})"),
-                                    QgsColorRampShader.ColorRampItem(breaks[3], QColor(255, 255, 0), f"Fair ({breaks[2]:.4f} - {breaks[3]:.4f})"),
-                                    QgsColorRampShader.ColorRampItem(breaks[4], QColor(144, 238, 144), f"Moderate ({breaks[3]:.4f} - {breaks[4]:.4f})"),
-                                    QgsColorRampShader.ColorRampItem(breaks[5], QColor(0, 200, 0), f"Good ({breaks[4]:.4f} - {breaks[5]:.4f})"),
-                                    QgsColorRampShader.ColorRampItem(breaks[6], QColor(0, 100, 0), f"Excellent ({breaks[5]:.4f} - {breaks[6]:.4f})")
-                                ]
-                                
+                                color_ramp.setColorRampType(QgsColorRampShader.Type.Discrete)
+                                color_ramp_items = []
+                                for i, label in enumerate(MCA_SUITABILITY_CLASS_LABELS):
+                                    lo = breaks[i]
+                                    hi = breaks[i + 1] if i < len(breaks) - 1 else max_val
+                                    color_ramp_items.append(
+                                        QgsColorRampShader.ColorRampItem(
+                                            hi,
+                                            MCA_SUITABILITY_CLASS_COLORS[i],
+                                            "{} ({:.4f} - {:.4f})".format(label, lo, hi),
+                                        )
+                                    )
                                 color_ramp.setColorRampItemList(color_ramp_items)
                                 shader.setRasterShaderFunction(color_ramp)
-                                
                                 renderer = QgsSingleBandPseudoColorRenderer(
                                     raster_layer.dataProvider(), 1, shader
                                 )
                                 raster_layer.setRenderer(renderer)
-                                
-                                # Force layer refresh
                                 raster_layer.triggerRepaint()
-                                raster_layer.reload()
-                                
-                                self.log_mca_message("✓ Applied 6-category classified color scheme to raster")
-                                self.log_mca_message(f"  Categories: Very Weak, Weak, Fair, Moderate, Good, Excellent")
+                                self.log_mca_message("✓ Applied shared 6-class scheme to MCA score raster")
                             except Exception as e:
-                                self.log_mca_message(f"  Warning: Could not apply styling: {str(e)}")
-                                import traceback
-                                self.log_mca_message(f"  Error details: {traceback.format_exc()}")
-                        
-                        # Always add the layer to the map, even if styling fails
+                                self.log_mca_message("  Warning: Could not apply raster styling: {}".format(e))
+
+                        try:
+                            raster_layer.setCustomProperty("wind_site_select_owned", True)
+                            raster_layer.setAbstract(
+                                "GeoTIFF of analysis-grid mca_score burned onto the master "
+                                "reference grid. Each master pixel inherits the aggregate score "
+                                "of its overlapping fishnet cell (not a per-pixel MCA recomputation)."
+                            )
+                        except Exception as _be_exc:
+                            _rl.best_effort_ignore(_be_exc, "wind_suitability.py:export_raster:owned")
                         QgsProject.instance().addMapLayer(raster_layer)
                         self._refresh_map_after_raster_layer_added(raster_layer)
-                        self.log_mca_message(f"✓ Raster layer added to map: {raster_layer.name()}")
-                        
-                        # Show success message with category ranges
-                        if range_val > 0:
+                        self.log_mca_message("✓ Raster layer added to map: {}".format(raster_layer.name()))
+                        self.log_mca_message("  Published path: {}".format(raster_output))
+
+                        if breaks and range_val > 0:
                             QMessageBox.information(
                                 self.dlg,
                                 "Export Successful",
-                                f"Optional MCA score raster exported and added to map:\n{raster_output}\n\n"
-                                f"Categorized into 6 suitability classes:\n"
-                                f"1. Very Weak (Dark Red) - {breaks[0]:.3f} to {breaks[1]:.3f}\n"
-                                f"2. Weak (Orange) - {breaks[1]:.3f} to {breaks[2]:.3f}\n"
-                                f"3. Fair (Yellow) - {breaks[2]:.3f} to {breaks[3]:.3f}\n"
-                                f"4. Moderate (Light Green) - {breaks[3]:.3f} to {breaks[4]:.3f}\n"
-                                f"5. Good (Green) - {breaks[4]:.3f} to {breaks[5]:.3f}\n"
-                                f"6. Excellent (Dark Green) - {breaks[5]:.3f} to {breaks[6]:.3f}"
+                                "MCA score raster exported:\n{}\n\n"
+                                "Meaning: fishnet cell scores painted onto the master grid "
+                                "(portable GeoTIFF). Class breaks match the Suitability Map.\n\n"
+                                "Very Weak {:.3f}–{:.3f}\nWeak {:.3f}–{:.3f}\nFair {:.3f}–{:.3f}\n"
+                                "Moderate {:.3f}–{:.3f}\nGood {:.3f}–{:.3f}\nExcellent {:.3f}–{:.3f}".format(
+                                    raster_output,
+                                    breaks[0], breaks[1],
+                                    breaks[1], breaks[2],
+                                    breaks[2], breaks[3],
+                                    breaks[3], breaks[4],
+                                    breaks[4], breaks[5],
+                                    breaks[5], breaks[6],
+                                ),
                             )
                         else:
                             QMessageBox.information(
                                 self.dlg,
                                 "Export Successful",
-                                f"Optional MCA score raster exported and added to map:\n{raster_output}\n\n"
-                                f"Note: All values are the same ({min_val:.3f}).\n"
-                                f"Color scheme applied with 6 categories."
+                                "MCA score raster exported:\n{}".format(raster_output),
                             )
                     else:
                         QMessageBox.warning(
                             self.dlg,
                             "Export Warning",
-                            f"Raster exported but failed to load:\n{raster_output}"
+                            "Raster exported but failed to load:\n{}".format(raster_output),
                         )
                 else:
                     QMessageBox.warning(
@@ -21873,6 +23126,15 @@ TIPS:
                         "Export Failed",
                         "Failed to export raster layer."
                     )
+                self._log_mca_export_timing(
+                    "raster_export",
+                    t_ras,
+                    master_wh="{}x{}".format(grid_w, grid_h),
+                )
+                try:
+                    _rl.safe_remove_tree(raster_staging_dir, protected_paths=self._protected_manifest_paths())
+                except Exception as _be_exc:
+                    _rl.best_effort_ignore(_be_exc, "wind_suitability.py:export_raster:staging_cleanup")
             
             # Export criterion rasters that have "Save?" checked
             criteria_list = self.extract_criteria_data()
@@ -21896,6 +23158,17 @@ TIPS:
                 self.log_mca_message("Criterion rasters saved (Save? checked):")
                 for name in saved_criteria:
                     self.log_mca_message(f"  ✓ {name}")
+
+            saved_lines = ["MCA results saved to:", output_dir, ""]
+            for path in export_summary_paths:
+                saved_lines.append(os.path.basename(path))
+            if saved_criteria:
+                saved_lines.append("")
+                saved_lines.append("Criterion rasters:")
+                saved_lines.extend(saved_criteria)
+            saved_lines.append("")
+            saved_lines.append("The map file is the MCA Suitability Map: scored cells clipped to the final suitable area.")
+            QMessageBox.information(self.dlg, "MCA Results Saved", "\n".join(saved_lines))
         
         except Exception as e:
             QMessageBox.critical(

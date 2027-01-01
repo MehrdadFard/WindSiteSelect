@@ -12,9 +12,14 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+# Bounded retries for transient Windows sharing / access-denied locks during os.replace.
+PUBLISH_RETRY_ATTEMPTS = 4
+PUBLISH_RETRY_DELAY_SEC = 0.25
 
 
 def best_effort_ignore(exc, context=""):
@@ -53,6 +58,7 @@ MERGED_EXCLUDE_MASK_TIF = "merged_exclude_mask.tif"
 INCLUDE_MASK_TIF = "include_mask.tif"
 MCA_GRID_SCORES_FILENAME = "mca_grid_with_scores.gpkg"
 MCA_SUITABILITY_MAP_FILENAME = "mca_suitability_map.gpkg"
+FINAL_AOI_VALIDATED_FILENAME = "final_aoi_validated.gpkg"
 
 
 def utc_now_iso() -> str:
@@ -377,15 +383,210 @@ def close_path_handles_best_effort(path: Optional[str]) -> None:
     return None
 
 
+def is_lock_or_access_denied(exc: BaseException) -> bool:
+    """True for Windows sharing violations / access-denied and equivalent lock errors."""
+    if isinstance(exc, PermissionError):
+        return True
+    winerr = getattr(exc, "winerror", None)
+    if winerr in (5, 32):  # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
+        return True
+    errno_v = getattr(exc, "errno", None)
+    if errno_v in (13, 11):  # EACCES, EAGAIN
+        return True
+    msg = str(exc).lower()
+    needles = (
+        "access is denied",
+        "being used by another",
+        "sharing violation",
+        "destination locked",
+        "winerror 5",
+        "winerror 32",
+    )
+    return any(n in msg for n in needles)
+
+
+def publication_error_is_lock(err: Optional[str]) -> bool:
+    """Classify a publish_file_atomic / publish_gpkg_atomic / raster replace error as a lock conflict."""
+    if not err:
+        return False
+    low = str(err).lower()
+    return any(
+        s in low
+        for s in (
+            "destination locked",
+            "access is denied",
+            "winerror 5",
+            "winerror 32",
+            "sharing violation",
+            "unresolved sqlite sidecars",
+            "destination gpkg has unresolved",
+            "cannot replace output",
+            "file may be open or locked",
+            "being used by another process",
+        )
+    )
+
+
+def immutable_output_fallback_path(
+    canonical_path: str,
+    fingerprint: Optional[str] = None,
+    default_ext: str = ".gpkg",
+) -> str:
+    """
+    Unique immutable sibling path when the canonical output cannot be replaced.
+
+    Example: mca_score_raster_<run_id>_<unique_id>.tif
+    """
+    dst = normalize_path(canonical_path) or str(canonical_path)
+    dest_dir = os.path.dirname(dst) or "."
+    base = os.path.basename(dst)
+    stem, ext = os.path.splitext(base)
+    if not ext:
+        ext = default_ext or ".bin"
+    fp = "".join(ch for ch in str(fingerprint or "na") if ch.isalnum() or ch in ("-", "_"))[:24]
+    if not fp:
+        fp = "na"
+    uid = uuid.uuid4().hex[:8]
+    return normalize_path(os.path.join(dest_dir, "{}_{}_{}{}".format(stem, fp, uid, ext))) or os.path.join(
+        dest_dir, "{}_{}_{}{}".format(stem, fp, uid, ext)
+    )
+
+
+def immutable_gpkg_fallback_path(
+    canonical_path: str,
+    fingerprint: Optional[str] = None,
+) -> str:
+    """Unique immutable sibling path for when the canonical GPKG cannot be replaced."""
+    return immutable_output_fallback_path(canonical_path, fingerprint=fingerprint, default_ext=".gpkg")
+
+
+def geotiff_sidecar_paths(tif_path: str) -> List[str]:
+    """Common GeoTIFF sidecar paths (.aux.xml, .ovr, .tfw, .xml)."""
+    base = normalize_path(tif_path) or ""
+    if not base:
+        return []
+    return [
+        base + ".aux.xml",
+        base + ".ovr",
+        base + ".tfw",
+        base + ".xml",
+        os.path.splitext(base)[0] + ".tfw",
+        os.path.splitext(base)[0] + ".aux.xml",
+    ]
+
+
+def publish_raster_with_immutable_fallback(
+    staging_path: str,
+    final_path: str,
+    validate_fn: Optional[Callable[[str], Tuple[bool, str]]] = None,
+    allow_immutable_fallback: bool = True,
+    fingerprint: Optional[str] = None,
+    replace_fn: Optional[Callable[[str, str], Tuple[bool, str]]] = None,
+) -> Tuple[bool, str, Optional[str], bool]:
+    """
+    Publish a staging raster to the canonical path; on lock, copy to a unique sibling.
+
+    ``replace_fn(staging, final) -> (ok, err)`` may wrap GDAL/QGIS-aware atomic replace.
+    When omitted, uses ``publish_file_atomic``.
+
+    Returns:
+        (ok, err, published_path, used_fallback)
+    """
+    staging = normalize_path(staging_path)
+    final = normalize_path(final_path)
+    if not staging or not final:
+        return False, "Raster publish paths are empty", None, False
+    if not os.path.isfile(staging):
+        return False, "Staging raster missing: {}".format(staging_path), None, False
+    try:
+        if os.path.getsize(staging) <= 0:
+            return False, "Staging raster is empty: {}".format(staging), None, False
+    except OSError as exc:
+        return False, "Cannot stat staging raster: {}".format(exc), None, False
+
+    if validate_fn is not None:
+        ok_v, err_v = validate_fn(staging)
+        if not ok_v:
+            return False, err_v or "Staging raster validation failed", None, False
+
+    if replace_fn is not None:
+        ok, err = replace_fn(staging, final)
+    else:
+        ok, err = publish_file_atomic(staging, final, validate_fn=None)
+    if ok:
+        return True, err or "", final, False
+
+    if not allow_immutable_fallback or not publication_error_is_lock(err):
+        return False, err or "Raster publication failed", None, False
+
+    # Re-validate staging before creating a unique sibling (never invent from a bad product).
+    if validate_fn is not None:
+        ok_v2, err_v2 = validate_fn(staging)
+        if not ok_v2:
+            return False, err_v2 or "Staging invalid after locked publish", None, False
+
+    fallback = immutable_output_fallback_path(final, fingerprint=fingerprint, default_ext=".tif")
+    if os.path.exists(fallback):
+        fallback = immutable_output_fallback_path(final, fingerprint=fingerprint, default_ext=".tif")
+
+    try:
+        os.makedirs(os.path.dirname(fallback) or ".", exist_ok=True)
+        shutil.copy2(staging, fallback)
+    except Exception as exc:
+        return (
+            False,
+            (
+                "Canonical raster publish failed ({}); "
+                "unique-path fallback also failed: {}"
+            ).format(err, exc),
+            None,
+            False,
+        )
+
+    if validate_fn is not None:
+        ok_fb, err_fb = validate_fn(fallback)
+        if not ok_fb:
+            try:
+                if os.path.isfile(fallback):
+                    os.remove(fallback)
+            except OSError as _be_exc:
+                best_effort_ignore(_be_exc, "results_lifecycle.py:raster_fallback:remove_bad")
+            # Also drop any accidental new sidecars next to a rejected fallback.
+            for side in geotiff_sidecar_paths(fallback):
+                try:
+                    if os.path.isfile(side):
+                        os.remove(side)
+                except OSError as _be_exc:
+                    best_effort_ignore(_be_exc, "results_lifecycle.py:raster_fallback:side_cleanup")
+            return (
+                False,
+                (
+                    "Canonical raster publish failed ({}); "
+                    "fallback validation failed: {}"
+                ).format(err, err_fb),
+                None,
+                False,
+            )
+
+    note = (
+        "Published immutable raster fallback (canonical path locked/unavailable). "
+        "Previous file left unchanged: {}\nFallback: {}"
+    ).format(final, fallback)
+    return True, note, fallback, True
+
+
 def publish_file_atomic(
     staging_path: str,
     final_path: str,
     validate_fn: Optional[Callable[[str], Tuple[bool, str]]] = None,
+    retries: int = PUBLISH_RETRY_ATTEMPTS,
+    retry_delay_sec: float = PUBLISH_RETRY_DELAY_SEC,
 ) -> Tuple[bool, str]:
     """
     Validate staging file, then os.replace onto final_path.
     Does not delete final_path before a successful replace.
     Cross-volume: copy to sibling staging then replace.
+    Retries briefly on transient Windows lock / access-denied errors.
     """
     src = normalize_path(staging_path)
     dst = normalize_path(final_path)
@@ -417,6 +618,7 @@ def publish_file_atomic(
 
     replace_src = src
     staging_copy = None
+    attempts = max(1, int(retries or 1))
     try:
         # Prefer same-directory staging for atomic replace across volumes
         same_dir = os.path.normcase(os.path.dirname(abs_src)) == os.path.normcase(os.path.dirname(abs_dst))
@@ -431,18 +633,29 @@ def publish_file_atomic(
                     try:
                         os.remove(staging_copy)
                     except OSError as _be_exc:
-                        best_effort_ignore(_be_exc, "results_lifecycle.py:L434")
+                        best_effort_ignore(_be_exc, "results_lifecycle.py:publish_file_atomic:copy_validate")
                     return False, err or "Copied staging validation failed"
             replace_src = staging_copy
 
-        os.replace(replace_src, dst)
-        staging_copy = None  # consumed by replace
-        return True, ""
-    except PermissionError as exc:
+        last_exc = None  # type: Optional[BaseException]
+        for attempt in range(attempts):
+            try:
+                os.replace(replace_src, dst)
+                staging_copy = None  # consumed by replace
+                return True, ""
+            except PermissionError as exc:
+                last_exc = exc
+            except OSError as exc:
+                if is_lock_or_access_denied(exc):
+                    last_exc = exc
+                else:
+                    return False, "Publication failed (previous output left unchanged): {}".format(exc)
+            if attempt + 1 < attempts:
+                time.sleep(float(retry_delay_sec) * (attempt + 1))
         return False, (
             "Destination locked (close the layer/file and retry). "
             "Previous output left unchanged: {}\n{}"
-        ).format(dst, exc)
+        ).format(dst, last_exc)
     except Exception as exc:
         return False, "Publication failed (previous output left unchanged): {}".format(exc)
     finally:
@@ -450,7 +663,7 @@ def publish_file_atomic(
             try:
                 os.remove(staging_copy)
             except OSError as _be_exc:
-                best_effort_ignore(_be_exc, "results_lifecycle.py:L453")
+                best_effort_ignore(_be_exc, "results_lifecycle.py:publish_file_atomic:cleanup")
 
 
 def gpkg_destination_sidecars_present(gpkg_path: str) -> List[str]:
@@ -618,8 +831,136 @@ def publish_gpkg_atomic(
             if os.path.isfile(side):
                 os.remove(side)
         except OSError as _be_exc:
-            best_effort_ignore(_be_exc, "results_lifecycle.py:L621")
+            best_effort_ignore(_be_exc, "results_lifecycle.py:publish_gpkg_atomic:sidecar_cleanup")
     return True, ""
+
+
+def publish_gpkg_with_immutable_fallback(
+    staging_path: str,
+    final_path: str,
+    validate_fn: Optional[Callable[[str], Tuple[bool, str]]] = None,
+    expected_layers: Optional[List[str]] = None,
+    min_features: Optional[int] = None,
+    allow_destination_sidecars: bool = False,
+    allow_immutable_fallback: bool = True,
+    fingerprint: Optional[str] = None,
+) -> Tuple[bool, str, Optional[str], bool]:
+    """
+    Publish staging GPKG to the canonical path; on Windows lock / sidecar conflict,
+    publish to a unique immutable sibling instead of failing hard.
+
+    Returns:
+        (ok, err, published_path, used_fallback)
+
+    Previous locked canonical file is never deleted or overwritten when fallback is used.
+    Invalid staging still fails without creating a fallback (previous output preserved).
+    """
+    staging = normalize_path(staging_path)
+    final = normalize_path(final_path)
+    if not staging or not final:
+        return False, "GPKG publish paths are empty", None, False
+
+    ok, err = publish_gpkg_atomic(
+        staging,
+        final,
+        validate_fn=validate_fn,
+        expected_layers=expected_layers,
+        min_features=min_features,
+        allow_destination_sidecars=allow_destination_sidecars,
+    )
+    if ok:
+        return True, "", final, False
+
+    if not allow_immutable_fallback or not publication_error_is_lock(err):
+        return False, err or "GPKG publication failed", None, False
+
+    # Staging must still be valid; do not invent a fallback from a bad product.
+    ok_v, err_v = validate_gpkg_sqlite(
+        staging, expected_layers=expected_layers, min_features=min_features
+    )
+    if not ok_v:
+        return False, err_v or "Staging invalid after locked publish", None, False
+    if validate_fn is not None:
+        ok_u, err_u = validate_fn(staging)
+        if not ok_u:
+            return False, err_u or "Staging user validation failed", None, False
+
+    fallback = immutable_gpkg_fallback_path(final, fingerprint=fingerprint)
+    if os.path.exists(fallback):
+        # Extremely unlikely collision — mint another unique path.
+        fallback = immutable_gpkg_fallback_path(final, fingerprint=fingerprint)
+
+    try:
+        os.makedirs(os.path.dirname(fallback) or ".", exist_ok=True)
+        shutil.copy2(staging, fallback)
+    except Exception as exc:
+        return (
+            False,
+            (
+                "Canonical GPKG publish failed ({}); "
+                "unique-path fallback also failed: {}"
+            ).format(err, exc),
+            None,
+            False,
+        )
+
+    ok_fb, err_fb = validate_gpkg_sqlite(
+        fallback, expected_layers=expected_layers, min_features=min_features
+    )
+    if not ok_fb:
+        try:
+            if os.path.isfile(fallback):
+                os.remove(fallback)
+        except OSError as _be_exc:
+            best_effort_ignore(_be_exc, "results_lifecycle.py:fallback:remove_bad")
+        return (
+            False,
+            (
+                "Canonical GPKG publish failed ({}); "
+                "fallback file failed validation: {}"
+            ).format(err, err_fb),
+            None,
+            False,
+        )
+    if validate_fn is not None:
+        ok_u2, err_u2 = validate_fn(fallback)
+        if not ok_u2:
+            try:
+                if os.path.isfile(fallback):
+                    os.remove(fallback)
+            except OSError as _be_exc:
+                best_effort_ignore(_be_exc, "results_lifecycle.py:fallback:remove_user_invalid")
+            return (
+                False,
+                (
+                    "Canonical GPKG publish failed ({}); "
+                    "fallback user validation failed: {}"
+                ).format(err, err_u2),
+                None,
+                False,
+            )
+
+    # Safe to drop staging sidecars only; leave locked canonical + its sidecars alone.
+    for side in gpkg_sidecar_paths(staging):
+        try:
+            if os.path.isfile(side):
+                os.remove(side)
+        except OSError as _be_exc:
+            best_effort_ignore(_be_exc, "results_lifecycle.py:fallback:staging_sidecar")
+    try:
+        if os.path.isfile(staging) and os.path.normcase(os.path.abspath(staging)) != os.path.normcase(
+            os.path.abspath(fallback)
+        ):
+            # Staging may still be needed by callers; do not delete here.
+            pass
+    except OSError as _be_exc:
+        best_effort_ignore(_be_exc, "results_lifecycle.py:fallback:staging_keep")
+
+    note = (
+        "Published immutable fallback (canonical path locked/unavailable). "
+        "Previous file left unchanged: {}\nFallback: {}"
+    ).format(final, fallback)
+    return True, note, fallback, True
 
 
 def resolve_authoritative_spatial_paths(
@@ -763,8 +1104,11 @@ def build_mca_section(
     suitability_map: Optional[str] = None,
     criteria_ref: Optional[str] = None,
     extra_outputs: Optional[List[str]] = None,
+    final_aoi: Optional[str] = None,
+    aoi_identity: Optional[str] = None,
+    aoi_fingerprint: Optional[str] = None,
 ) -> Dict[str, Any]:
-    return {
+    section = {
         "run_id": run_id,
         "created_at": utc_now_iso(),
         "spatial_run_id": spatial_run_id,
@@ -775,6 +1119,35 @@ def build_mca_section(
             path_rel_to_root(results_root, p) for p in (extra_outputs or []) if p
         ],
     }
+    if final_aoi:
+        section["final_aoi"] = path_rel_to_root(results_root, final_aoi)
+    if aoi_identity:
+        section["aoi_identity"] = aoi_identity
+    if aoi_fingerprint:
+        section["aoi_fingerprint"] = aoi_fingerprint
+    return section
+
+
+def resolve_manifest_final_aoi(
+    results_root: str,
+    manifest: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """
+    Absolute path of the current-run final AOI from the manifest, if present and on disk.
+    Prefers mca.final_aoi (may be an immutable fallback filename).
+    """
+    if not isinstance(manifest, dict):
+        return None
+    mca = manifest.get("mca")
+    if not isinstance(mca, dict):
+        return None
+    rel = mca.get("final_aoi")
+    if not rel:
+        return None
+    abs_p = path_abs_from_root(results_root, rel)
+    if abs_p and os.path.isfile(abs_p):
+        return normalize_path(abs_p)
+    return None
 
 
 def update_manifest_after_spatial(

@@ -44,6 +44,7 @@ RUNTIME_FILES = [
     "analysis_crs.py",
     "crs_reprojection_helper.py",
     "scoring_raster_helper.py",
+    "wizard_help.py",
     "resources.py",
 ]
 
@@ -56,6 +57,7 @@ REQUIRED_IN_PACKAGE = [
     "wind_suitability_dialog.py",
     "wind_suitability_dialog_base.ui",
     "results_lifecycle.py",
+    "wizard_help.py",
     "resources.py",
     "icon.png",
 ]

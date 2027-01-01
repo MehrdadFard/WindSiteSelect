@@ -71,7 +71,7 @@ You must supply project-appropriate datasets, for example:
 - Vector layers for exclusion / inclusion constraints (protected areas, infrastructure, etc.)
 - Optional MCA criterion rasters
 
-Supported inputs follow normal QGIS/GDAL raster and vector formats. CRS handling follows the plugin’s analysis-CRS helpers; mismatched CRS layers may be reprojected or rejected depending on the workflow step.
+Supported inputs follow normal QGIS/GDAL raster and vector formats. The plugin suggests a metric analysis CRS from the AOI: EPSG:3035 inside Europe, otherwise the local UTM zone. After the AOI is set, the suggested CRS is shown and can be confirmed or replaced with another projected CRS in metres. Later clipping, buffers, slope, spatial filtering, and MCA use that confirmed CRS. Mismatched input layers are reprojected to it.
 
 **Important:** empty wind/DEM path fields do **not** load bundled sample Germany rasters. Analysis stops until a valid user path or map layer is provided.
 
@@ -89,6 +89,8 @@ Supported inputs follow normal QGIS/GDAL raster and vector formats. CRS handling
 8. **MCA Evaluation** — generate the analysis grid, then Run MCA Analysis (requires Spatial Filtering outputs).
 9. **Review outputs** — rasters, polygons, and optional Excel/CSV report in a user-chosen folder.
 10. **Iterate** — re-run spatial or MCA steps as inputs change; the plugin tracks the current run via `results/current_run.json`.
+
+Each wizard tab has a **Help** button. It opens a short guide for the current step. Scroll the guide, then close it.
 
 ---
 
@@ -120,7 +122,7 @@ When a vector is selected, choose one method in **Select Vector Analysis Method*
 | Method | Behaviour |
 |---|---|
 | **Binary Analysis** | Rasterize features onto the master grid: burn value **1** where features are present, background **0**, Byte NoData **255**. Point, line, and polygon geometries supported by the historical GDAL rasterize path are accepted; empty / null-geometry layers are rejected. |
-| **Proximity Analysis** | Rasterize presence (as above), then compute distance to value **1** with `gdal:proximity` in **georeferenced units** (meters on a projected analysis CRS such as EPSG:3035 — not geographic degrees). Unlimited max distance. The distance raster is inverse min–max normalized to suitability in **[0, 1]** (`1` = nearest, `0` = farthest within the observed range), matching the original Suitability Analysis workflow. |
+| **Proximity Analysis** | Rasterize presence (as above), then compute distance to value **1** with `gdal:proximity` in **georeferenced units** (metres on the confirmed projected analysis CRS — EPSG:3035 in Europe, otherwise the local UTM zone or the CRS you confirmed — not geographic degrees). Unlimited max distance. The distance raster is inverse min–max normalized to suitability in **[0, 1]** (`1` = nearest, `0` = farthest within the observed range), matching the original Suitability Analysis workflow. |
 
 Derived rasters are aligned to the current master reference grid (cell size, dimensions, CRS, geotransform). Beneficial / Penalizing roles apply after this conversion during MCA normalization: for Proximity suitability, **Beneficial** rewards proximity; choosing **Penalizing** inverts that ranking. Binary presence as **Penalizing** lowers scores where features exist (exclusion-like). Existing plain-raster scoring mathematics are unchanged.
 
@@ -156,9 +158,8 @@ Typical outputs (names may vary by run layout):
 |---|---|
 | Prospect / spatial filter rasters | Byte masks of screened or final suitable areas |
 | `spatial_final_polygons.gpkg` | Vector polygons of suitable areas |
-| MCA score / suitability rasters | Continuous or classified suitability surfaces |
-| MCA suitability map (GeoPackage) | Vector/grid-related MCA results |
-| `mca_report.xlsx` / CSV | Tabular summary when reporting is requested |
+| MCA suitability map (GeoPackage) | Scored suitable areas shown after Run MCA and saved by Save MCA Results |
+| `mca_report.xlsx` / CSV | Short MCA report: suitable area, score, category, and criterion values |
 | `results/current_run.json` | Manifest of the authoritative current run |
 
 Canonical durable outputs live under the project’s `results/runs/<run_id>/` tree. Flat `results/` alias files may exist for compatibility but are not authoritative when a valid manifest/session path exists.
@@ -174,7 +175,7 @@ Canonical durable outputs live under the project’s `results/runs/<run_id>/` tr
 | GDAL/OGR | Raster/vector I/O | QGIS |
 | NumPy | Array processing where used | Typically bundled with QGIS |
 | QGIS Processing | Geoprocessing algorithms | QGIS |
-| **openpyxl** (optional) | Writes `mca_report.xlsx` (Summary / Detailed / Metadata sheets) | Not bundled with this plugin; not guaranteed in every QGIS install |
+| **openpyxl** (optional) | Writes `mca_report.xlsx` when the user clicks Save MCA Results | Not bundled with this plugin; not guaranteed in every QGIS install |
 
 **openpyxl** is optional and used only for Excel MCA reporting. If it is not installed in the QGIS Python environment, Excel export fails gracefully and does not prevent plugin load or MCA computation. When CSV export is enabled, a CSV report may still be written. To enable Excel reports, install openpyxl into the same Python environment that QGIS uses (for example via the OSGeo4W / QGIS Python shell: `python -m pip install openpyxl`).
 
@@ -186,18 +187,18 @@ No separate pip install is required for core functionality on a standard QGIS de
 
 | Environment | Status |
 |---|---|
-| Windows + QGIS **4.0.3** | **Verified** (Stable 0.3.3) |
+| Windows + QGIS **4.0.3** | **Verified** (Stable 0.3.6) |
 | QGIS 3.44 LTR / other QGIS 3.x | **Not supported** by this Stable release |
 | Linux | **Not verified** |
 | macOS | **Not verified** |
 
-`metadata.txt` declares `qgisMinimumVersion=4.0` and `qgisMaximumVersion=4.99`. QGIS 3.44 LTR users should not treat 0.3.3 as compatible until a separately verified build exists. Impact: LTR 3.x deployments cannot install this Stable build under the declared minimum without overriding metadata.
+`metadata.txt` declares `qgisMinimumVersion=4.0` and `qgisMaximumVersion=4.99`. QGIS 3.44 LTR users should not treat 0.3.6 as compatible until a separately verified build exists. Impact: LTR 3.x deployments cannot install this Stable build under the declared minimum without overriding metadata.
 
 ---
 
 ## 10. Current limitations
 
-- Stable **0.3.3** is verified on **Windows QGIS 4.0.3** only.
+- Stable **0.3.6** is verified on **Windows QGIS 4.0.3** only.
 - Optional Excel reporting depends on **openpyxl** (not bundled; install into the QGIS Python environment if Excel export is required).
 - Interactive workflows assume a desktop QGIS session (not QGIS Server).
 - Large rasters and complex MCA grids can be memory- and disk-intensive.
@@ -255,6 +256,40 @@ Repository: https://github.com/MehrdadFard/WindSiteSelect
 ---
 
 ## 14. Release history
+
+### 0.3.6 – CRS, MCA reliability, hatch, and wizard Help (2027-01)
+
+- Stable patch (`experimental=False`) for QGIS Plugin Repository upload, replacing 0.3.5.
+- Analysis CRS is suggested from the AOI centroid: EPSG:3035 inside Europe, otherwise the local UTM zone. The suggestion is shown and can be confirmed or changed. The map canvas CRS is not used as the analysis CRS.
+- Large AOI grid generation is faster. The ready grid is stored for MCA and is not drawn cell by cell on the map.
+- Final Suitable Areas are shown with a visible dark cross-hatch, not only an outline.
+- Slope thresholds stay in order. Defaults remain Good **1.0°**, Moderate **3.0°**, Max **5.0°**. Out-of-order values are reset when Decision Making opens.
+- Spatial Filtering copies the current-run `spatial_filtered.tif` to the results alias and keeps the run file, so the first **Run MCA Analysis** can find the completed Spatial Filtering result.
+- Regenerating the MCA grid after a previous final AOI was saved no longer fails with AOI validation / save errors.
+- **Save MCA Results** writes the suitability map already shown after Run MCA, plus a short Excel report. Optional CSV copies remain available.
+- Each wizard tab has one **Help** button that opens a short, scrollable guide for that step.
+- No intentional change to core GIS scoring algorithms. Verified on Windows with QGIS **4.0.3** only.
+
+### 0.3.5 – Dual UI, responsive layout, and workflow reliability (2026-11)
+
+- Stable usability release (`experimental=False`) for QGIS Plugin Repository upload.
+- Dual presentation modes: **Standalone Window** and **Docked Panel**, sharing one `WindSuitabilityPanel` with a remembered QSettings preference.
+- Responsive compact layouts for narrow docks (~480–540 px) without horizontal clipping of primary workflow controls.
+- AOI rectangle drawing with live preview and improved CRS handling during digitizing.
+- Spatial Filter Layers initial empty state uses the same compact three-row layer-entry cards as dynamically added rows (placeholder is not processed as a filter layer).
+- Softened primary-action button styling (muted slate-teal) for better visual harmony with QGIS chrome; secondary actions remain neutral.
+- More reliable Wind Analysis and DEM Analysis raster publication (unique/immutable output paths; previous successful rasters preserved when a new run fails or is superseded).
+- Decision Making layout refinements and slope-threshold defaults: Good **1.0°**, Moderate **3.0°**, Max **5.0°**.
+- Security remediation for QGIS Plugin Repository Bandit **B110** (`try`/`except`/`pass`): capability checks, narrow Qt/SIP `RuntimeError` handling, and logged best-effort helpers instead of silent pass.
+- No intentional change to core GIS analysis algorithms. Does not perform bankable energy-yield, AEP, or wake modelling. Verified on Windows with QGIS **4.0.3** only.
+
+### 0.3.4 – Qt6 / Code Quality / startup UX patch (2026-11)
+
+- Stable patch (`experimental=False`) for QGIS Plugin Repository Code Quality and Qt6 compatibility checks.
+- Scoped Qt6 / PyQGIS 4 enums and `dialog.exec()` modernization via the official migration tooling, reviewed against QGIS 4.0.3 APIs.
+- Flake8 cleanup: bare `except` removed; duplicate Decision Making methods and unused reimports consolidated.
+- Opening Wind Site Select no longer auto-adds a previous **MCA Suitability Map** from `current_run.json` into a new/untitled project. Result files remain on disk; layers already saved in an opened QGIS project are left alone. To view an old map, re-run MCA or add the GeoPackage manually.
+- No intentional change to GIS analysis algorithms. Verified on Windows with QGIS **4.0.3** only.
 
 ### 0.3.3 – Stable security patch (2026-11)
 

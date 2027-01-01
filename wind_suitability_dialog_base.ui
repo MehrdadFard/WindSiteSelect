@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <ui version="4.0">
- <class>WindSuitabilityDialogBase</class>
- <widget class="QDialog" name="WindSuitabilityDialogBase">
+ <class>WindSuitabilityPanelBase</class>
+ <widget class="QWidget" name="WindSuitabilityPanelBase">
   <property name="geometry">
    <rect>
     <x>0</x>
@@ -16,7 +16,7 @@
   <widget class="QTabWidget" name="tabWidget_EXC">
    <property name="geometry">
     <rect>
-     <x>-10</x>
+     <x>0</x>
      <y>0</y>
      <width>731</width>
      <height>611</height>
@@ -24,14 +24,14 @@
    </property>
    <property name="minimumSize">
     <size>
-     <width>731</width>
-     <height>611</height>
+     <width>0</width>
+     <height>0</height>
     </size>
    </property>
    <property name="maximumSize">
     <size>
-     <width>731</width>
-     <height>611</height>
+     <width>16777215</width>
+     <height>16777215</height>
     </size>
    </property>
    <property name="palette">
@@ -1917,28 +1917,17 @@
            <number>4</number>
           </property>
           <item>
-           <widget class="QCheckBox" name="chk_export_ranked_grid">
+           <widget class="QLabel" name="lbl_export_save_hint">
             <property name="font">
              <font>
               <pointsize>9</pointsize>
-              <bold>true</bold>
              </font>
             </property>
-            <property name="text">
-             <string>Export MCA score raster (optional)</string>
-            </property>
-           </widget>
-          </item>
-          <item>
-           <widget class="QCheckBox" name="chk_export_ranked_polygons">
-            <property name="font">
-             <font>
-              <pointsize>9</pointsize>
-              <bold>true</bold>
-             </font>
+            <property name="wordWrap">
+             <bool>true</bool>
             </property>
             <property name="text">
-             <string>Export MCA score clipped to suitable areas (optional)</string>
+             <string>Save writes the MCA Suitability Map and a short Excel report. The map is the scored suitable area already shown after Run MCA.</string>
             </property>
            </widget>
           </item>
@@ -1950,10 +1939,10 @@
              </font>
             </property>
             <property name="toolTip">
-             <string>When unchecked, only mca_report.xlsx is written (Summary, Detailed, Metadata sheets).</string>
+             <string>Also write CSV copies of the MCA report. The Excel report and suitability map are always saved.</string>
             </property>
             <property name="text">
-             <string>Also export MCA CSV reports</string>
+             <string>Export MCA CSV reports (optional)</string>
             </property>
            </widget>
           </item>
